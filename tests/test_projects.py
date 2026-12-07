@@ -179,3 +179,13 @@ async def test_task_of_removed_project_fails_clearly(tmp_path):
     with pytest.raises(ValueError, match="Project 'alpha' is not configured"):
         with agent.in_project('A-1'):
             pass
+
+
+@pytest.mark.asyncio
+async def test_sync_reports_failures_instead_of_an_empty_queue(tmp_path):
+    agent, db = orchestrator(tmp_path, {'project = A': ['A-1']})  # beta's query fails
+    assert [issue.key for issue in await agent.sync_jira()] == ['A-1']
+    assert 'beta' in agent.sync_errors and 'bad JQL' in agent.sync_errors['beta']
+    agent.projects.save(agent.projects.get('alpha').model_copy(update={'jira_jql': 'broken too'}))
+    with pytest.raises(RuntimeError, match='bad JQL'):
+        await agent.sync_jira()

@@ -83,6 +83,51 @@ Or use **Settings → Projects** in the app. Each project is a folder you can al
   becomes the first project when the daemon or the app starts. It keeps its prompt (or the old built-in one, which was
   written for that repository) and its worktree folder, and existing tasks are assigned to it.
 
+## Review quality
+
+### Spec gate (with planning on)
+
+The planner judges whether the issue says enough to build the right thing and rates each open question LOW / MEDIUM /
+HIGH by the cost of a wrong answer. An unclear issue, or any HIGH question (security, authorization, tenant isolation,
+personal data, money, grading, data integrity), stops the task before coding in *Needs you* as "needs clarification";
+the decision agent never answers these by itself. LOW and MEDIUM questions still go to the decision agent when it is on.
+Answering resumes the task in its worktree with the plan. `JCA_SPEC_GATE=false` restores the old flow.
+
+### Acceptance criteria proven by tests
+
+The planner writes acceptance criteria (AC1, AC2, …). The coder reports, per criterion, the test files and a narrow
+command that runs them. After the local checks pass, the daemon runs each command on the change (must pass) and on the
+base commit with the new test files copied in (must fail): a test that passes on both does not prove anything.
+Failing, weak or missing evidence goes back to the coder (failing within the fix rounds, weak or missing once); what
+remains is listed in the report and raises the review risk. The commands come from the agent, so they only run when they
+match the project's approved command patterns (**Approve commands automatically**, e.g. `npx vitest run *`,
+`./mvnw -q test -Dtest=*`); others are listed as not run.
+
+### Review risk
+
+Every finished task gets LOW / MEDIUM / HIGH from the files it changed: auth, tenant, personal data, payments,
+migrations, CI and a project's own `risk_patterns` are HIGH; only styles, docs and translations are LOW. Unproven
+acceptance criteria raise it to MEDIUM and HIGH-risk agent decisions to HIGH. The dashboard shows it on the task.
+
+### Review verdicts and stats
+
+Finish a review with a verdict instead of only marking it done: **accepted** as is, **changed** (accepted after your
+edits) or **rejected**, with a short reason. When the agent hands off, the daemon snapshots the worktree as a git tree;
+at the verdict it measures how much you changed since then. `jira-codex-agent stats` shows the acceptance rate and the
+lines you changed per project and coding agent.
+
+```bash
+.venv/bin/jira-codex-agent done TM-42 --verdict changed --reason "missing tenant filter"
+.venv/bin/jira-codex-agent stats
+```
+
+### Take over and work without Jira
+
+- **Take over in Terminal** (task menu) or `jira-codex-agent takeover KEY` opens the worktree with the coding agent's
+  own session resumed (`codex resume`, `claude --resume`, `agy --conversation`), so you pair from where it stopped.
+- **Run without Jira…** (sidebar) or `jira-codex-agent run "prompt" --title … --project …` queues a `LOCAL-n` task that
+  runs like an issue in a fresh worktree, e.g. to try a prompt or an agent. `delete LOCAL-n` removes it.
+
 ## launchd
 
 Stop any daemon started from the app, then install the launch agent so the daemon starts at

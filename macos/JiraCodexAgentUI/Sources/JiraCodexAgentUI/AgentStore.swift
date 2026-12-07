@@ -97,7 +97,9 @@ final class AgentStore: ObservableObject {
         defer { isFetchingJira = false }
         do {
             let result = try await client.request("fetch_jira", socketPath: expandedSocketPath, as: FetchJiraResponse.self)
+            let failed = (result.errors ?? [:]).keys.sorted().map { projectTitle($0) ?? $0 }
             fetchJiraMessage = "Synced \(result.count) Jira tasks"
+                + (failed.isEmpty ? "" : " · failed: " + failed.joined(separator: ", "))
             await refresh()
         } catch {
             fetchJiraMessage = nil
@@ -132,7 +134,55 @@ final class AgentStore: ObservableObject {
         } catch { taskActionError = error.localizedDescription }
     }
 
+    // Review verdicts, takeover and work without Jira
+
+    @Published var pendingReview: AgentTask?
+    @Published var isShowingLocalTask = false
+
+    /// verdict: accepted (as is), changed (accepted after your edits) or rejected; the daemon measures your edits.
+    func finishReview(_ task: AgentTask, verdict: String, reason: String) async {
+        do {
+            _ = try await client.request("review_done:" + task.issueKey, socketPath: expandedSocketPath,
+                                         as: PauseResponse.self, extra: ["verdict": verdict, "reason": reason])
+            await refresh()
+        } catch { taskActionError = error.localizedDescription }
+    }
+
+    /// Opens Terminal in the task's worktree with the coding agent's own session resumed, to continue by hand.
+    func takeOver(_ task: AgentTask) async {
+        do {
+            let info = try await client.request("takeover:" + task.issueKey, socketPath: expandedSocketPath,
+                                                as: TakeoverResponse.self)
+            func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+            let script = "#!/bin/zsh -l\ncd \(quoted(info.worktree)) || exit 1\nclear\n"
+                + "echo \(quoted("Taking over \(task.issueKey) in \(info.worktree)"))\n"
+                + (info.command.isEmpty ? "exec $SHELL -l\n" : "\(info.command)\nexec $SHELL -l\n")
+            let file = FileManager.default.temporaryDirectory
+                .appendingPathComponent("takeover-\(task.issueKey.lowercased()).command")
+            try script.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+            NSWorkspace.shared.open(file)
+        } catch { taskActionError = error.localizedDescription }
+    }
+
+    /// Queues work without a Jira issue (LOCAL-n) in a project; returns its key.
+    func runLocal(prompt: String, title: String, project: String?) async -> String? {
+        do {
+            var extra = ["prompt": prompt, "title": title]
+            if let project { extra["project"] = project }
+            let response = try await client.request("run", socketPath: expandedSocketPath, as: RunLocalResponse.self,
+                                                    extra: extra)
+            await refresh()
+            selectedTaskID = response.key
+            return response.key
+        } catch {
+            taskActionError = error.localizedDescription
+            return nil
+        }
+    }
+
     func jiraIssueURL(_ task: AgentTask) -> URL? {
+        guard !task.isLocal else { return nil }
         let base = jiraURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         return base.isEmpty ? nil : URL(string: base + "/browse/" + task.issueKey)
     }

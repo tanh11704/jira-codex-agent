@@ -145,6 +145,72 @@ struct TaskReport: Codable, Hashable {
     let images: [ReportImage]?
     let branch: String?
     let report: String?
+    let acceptance: [AcceptanceEvidence]?
+    /// The planner stopped before coding to ask for clarification.
+    let specGate: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case status, summary, blockers, questions, tests, images, branch, report, acceptance
+        case specGate = "spec_gate"
+    }
+}
+
+/// One acceptance criterion and the automated test that proves it, as the daemon verified it.
+struct AcceptanceEvidence: Codable, Hashable {
+    let id: String?
+    let criterion: String?
+    let tests: [String]?
+    let command: String?
+    let note: String?
+    let status: String?
+
+    var label: String {
+        switch status {
+        case "PROVEN": return "Proven: fails on base, passes on the change"
+        case "PASSES": return "Passes (base not compared)"
+        case "PASSES_ON_BASE": return "Weak: also passes on base"
+        case "FAILS": return "Fails on the change"
+        case "NOT_RUN": return "Not run: command not approved for this project"
+        case "UNTESTED": return "No automated test"
+        default: return status ?? "Not verified"
+        }
+    }
+
+    var isProven: Bool { status == "PROVEN" || status == "PASSES" }
+}
+
+/// How carefully the change should be reviewed, judged by the daemon from the files it touches.
+struct TaskRisk: Codable, Hashable {
+    let level: String
+    let reasons: [String]
+    let files: Int?
+}
+
+/// The human's verdict when the review was finished.
+struct ReviewOutcome: Codable, Hashable {
+    struct Changes: Codable, Hashable {
+        let files: Int?
+        let insertions: Int?
+        let deletions: Int?
+    }
+
+    let verdict: String
+    let reason: String?
+    let humanChanges: Changes?
+
+    enum CodingKeys: String, CodingKey {
+        case verdict, reason
+        case humanChanges = "human_changes"
+    }
+
+    var title: String {
+        switch verdict {
+        case "accepted": return "Accepted as is"
+        case "changed": return "Accepted after your edits"
+        case "rejected": return "Rejected"
+        default: return verdict
+        }
+    }
 }
 
 /// One image slot in the changed UI: an existing asset, a verified web image, or a prompt for the human to generate.
@@ -235,6 +301,8 @@ struct AgentTask: Codable, Identifiable, Hashable {
     let allowedApprovals: String?
     let agents: String?
     let project: String?
+    let risk: String?
+    let reviewOutcome: String?
 
     private func decode<T: Decodable>(_ value: String?, as type: T.Type) -> T? {
         guard let value, let data = value.data(using: .utf8) else { return nil }
@@ -270,6 +338,10 @@ struct AgentTask: Codable, Identifiable, Hashable {
         guard let review, let data = review.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(ClaudeReview.self, from: data)
     }
+
+    var parsedRisk: TaskRisk? { decode(risk, as: TaskRisk.self) }
+    var parsedReviewOutcome: ReviewOutcome? { decode(reviewOutcome, as: ReviewOutcome.self) }
+    var isLocal: Bool { issueKey.hasPrefix("LOCAL-") }
 
     var parsedReport: TaskReport? {
         guard let report, let data = report.data(using: .utf8) else { return nil }
@@ -342,7 +414,8 @@ struct AgentTask: Codable, Identifiable, Hashable {
         case issueKey = "issue_key"
         case summary, state, worktree
         case sessionId = "session_id"
-        case error, description, priority, attempts, report, plan, review, phase, decisions, agents, project
+        case error, description, priority, attempts, report, plan, review, phase, decisions, agents, project, risk
+        case reviewOutcome = "review_outcome"
         case claudeUsage = "claude_usage"
         case declinedApprovals = "declined_approvals"
         case allowedApprovals = "allowed_approvals"
@@ -369,12 +442,24 @@ struct PauseResponse: Decodable {
     let paused: Bool
 }
 
+struct TakeoverResponse: Decodable {
+    let worktree: String
+    let agent: String?
+    let session: String?
+    let command: String
+}
+
+struct RunLocalResponse: Decodable {
+    let key: String
+}
+
 struct DiscardResponse: Decodable {
     let deletedBranches: [String]
 }
 
 struct FetchJiraResponse: Decodable {
     let count: Int
+    let errors: [String: String]?  // project id → why its query failed
 }
 
 struct TaskLogEvent: Decodable, Identifiable {

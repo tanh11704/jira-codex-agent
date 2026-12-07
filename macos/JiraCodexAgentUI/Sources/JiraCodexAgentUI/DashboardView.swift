@@ -22,6 +22,12 @@ struct DashboardView: View {
             }
         }
         .onDisappear { store.stopRefreshing() }
+        .sheet(item: $store.pendingReview) { task in
+            ReviewVerdictSheet(task: task).environmentObject(store)
+        }
+        .sheet(isPresented: $store.isShowingLocalTask) {
+            LocalTaskSheet().environmentObject(store)
+        }
         .sheet(isPresented: $store.isShowingSettings) {
             SettingsView().environmentObject(store)
         }
@@ -88,6 +94,20 @@ struct DashboardView: View {
                 }
                 .buttonStyle(.plain)
                 .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+                Button {
+                    store.isShowingLocalTask = true
+                } label: {
+                    Label("Run without Jira…", systemImage: "play.square")
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                .disabled(store.connection != .online)
 
                 Button {
                     Task { await store.fetchJiraNow() }
@@ -301,6 +321,12 @@ private struct TaskRow: View {
                 }
             }
             Spacer()
+            if let risk = task.parsedRisk, risk.level != "LOW", ["review", "needs_human"].contains(task.state) {
+                Label(risk.level == "HIGH" ? "High risk" : "Medium risk",
+                      systemImage: risk.level == "HIGH" ? "exclamationmark.shield.fill" : "shield")
+                    .font(.caption).foregroundStyle(Color.riskTint(risk.level))
+                    .help(risk.reasons.joined(separator: "\n"))
+            }
             if store.approvals.contains(where: { $0.threadId == task.sessionId }) {
                 Label("Waiting for approval", systemImage: "hand.raised.fill")
                     .font(.caption).foregroundStyle(.orange)

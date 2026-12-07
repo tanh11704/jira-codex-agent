@@ -43,7 +43,11 @@ struct TaskActionItems: View {
 
     var body: some View {
         if task.state == "review" || task.state == "needs_human" {
-            Button("Mark reviewed") { Task { await store.taskAction("review_done", task: task) } }
+            Button("Finish review…") { store.pendingReview = task }
+        }
+        if task.worktree != nil && ["review", "needs_human", "failed", "interrupted"].contains(task.state) {
+            Button("Take over in Terminal") { Task { await store.takeOver(task) } }
+                .help("Opens Terminal in the worktree with the coding agent's own session resumed, so you continue where it stopped.")
         }
         if ["interrupted", "failed", "needs_human"].contains(task.state) {
             Button("Resume in same worktree") { Task { await store.resumeTask(task) } }
@@ -217,6 +221,43 @@ struct TaskDetailView: View {
                 }
                 if let note = task.retryNote {
                     callout("Note for this attempt", note, symbol: "text.bubble", color: .blue)
+                }
+                if let outcome = task.parsedReviewOutcome {
+                    callout("Review: \(outcome.title)",
+                            [outcome.reason, outcome.humanChanges.map { "You changed \($0.files ?? 0) file(s), +\($0.insertions ?? 0)/-\($0.deletions ?? 0) lines." }]
+                                .compactMap { $0 }.joined(separator: "\n").ifEmpty("No note."),
+                            symbol: outcome.verdict == "rejected" ? "xmark.seal" : "checkmark.seal",
+                            color: outcome.verdict == "rejected" ? .red : .green)
+                }
+                if let risk = task.parsedRisk {
+                    callout("Review risk: \(risk.level)", risk.reasons.isEmpty ? "Nothing sensitive touched."
+                            : risk.reasons.map { "• " + $0 }.joined(separator: "\n"),
+                            symbol: risk.level == "HIGH" ? "exclamationmark.shield.fill" : "shield",
+                            color: Color.riskTint(risk.level))
+                }
+                if let report = task.parsedReport, report.specGate == true {
+                    callout("Needs clarification before coding",
+                            "The planner found the issue unclear or a decision too risky for an agent. Answer the questions (or improve the Jira issue and retry); coding then starts with the plan.",
+                            symbol: "questionmark.bubble", color: .orange)
+                }
+                if let evidence = task.parsedReport?.acceptance, !evidence.isEmpty {
+                    section("Acceptance criteria — \(evidence.filter(\.isProven).count)/\(evidence.count) proven") {
+                        ForEach(evidence, id: \.self) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(alignment: .top) {
+                                    Image(systemName: item.isProven ? "checkmark.circle.fill"
+                                          : (item.status == "FAILS" ? "xmark.circle.fill" : "exclamationmark.circle.fill"))
+                                        .foregroundStyle(item.isProven ? .green : (item.status == "FAILS" ? .red : .orange))
+                                    Text("\(item.id ?? "") \(item.criterion ?? "")").font(.callout)
+                                }
+                                Text(item.label + (item.command.map { $0.isEmpty ? "" : " · " + $0 } ?? "")
+                                     + (item.note.map { $0.isEmpty ? "" : " · " + $0 } ?? ""))
+                                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    .padding(.leading, 22)
+                            }
+                        }
+                    }
+                    .textSelection(.enabled)
                 }
                 if let report = task.parsedReport {
                     section("\(coderTitle) report — \(report.status)") {
@@ -574,5 +615,19 @@ private struct ReportImageRow: View {
         }
         .buttonStyle(.borderless)
         .font(.caption)
+    }
+}
+
+extension String {
+    func ifEmpty(_ fallback: String) -> String { isEmpty ? fallback : self }
+}
+
+extension Color {
+    static func riskTint(_ level: String) -> Color {
+        switch level {
+        case "HIGH": return .red
+        case "MEDIUM": return .orange
+        default: return .green
+        }
     }
 }

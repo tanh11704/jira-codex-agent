@@ -47,6 +47,8 @@ class Project(BaseModel):
     baseline_setup_command: str = ''
     auto_approve_commands: list[str] = []
     ui_capture: bool = True
+    # Extra path patterns (fnmatch, e.g. src/grading/*) that make a change HIGH risk for review.
+    risk_patterns: list[str] = []
     # Kept in their own Markdown files, not in project.json.
     task_prompt: str = Field(default='', exclude=True)
     decide_prompt: str = Field(default='', exclude=True)
@@ -72,7 +74,7 @@ class Project(BaseModel):
             return None
         return Path(value).expanduser()
 
-    @field_validator('verify_commands', 'auto_approve_commands')
+    @field_validator('verify_commands', 'auto_approve_commands', 'risk_patterns')
     @classmethod
     def lines(cls, value: list[str]) -> list[str]:
         return [line.strip() for line in value if line.strip() and not line.strip().startswith('#')]

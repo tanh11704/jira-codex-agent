@@ -4,9 +4,12 @@ import asyncio
 import contextvars
 import logging
 import json
+import os
 import re
+import shlex
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -21,7 +24,7 @@ from jira_codex_agent.claude.prompts import (BACKEND_SCOPE, CLASSIFY_SCHEMA, DEC
                                              REVIEW_SCHEMA, RISKS, classify_prompt, decide_prompt, decision_lines, decisions_prompt,
                                              decisions_report,
                                              findings_text, fix_prompt, frontend_scope, merge_reports, plan_markdown,
-                                             plan_prompt, plan_section, review_prompt)
+                                             plan_prompt, plan_section, question_text, review_prompt)
 from jira_codex_agent.claude.quota import ClaudeQuotaReader
 from jira_codex_agent.claude.runner import ClaudeResult, ClaudeRunner
 from jira_codex_agent.codex.models import CodexRunResult, RunOutcome
@@ -31,12 +34,14 @@ from jira_codex_agent.codex.runner import CodexRunner
 from jira_codex_agent.config import DEFAULT_DECIDE_INSTRUCTIONS, DEFAULT_TASK_INSTRUCTIONS, Settings
 from jira_codex_agent.git.worktree import WorktreeManager
 from jira_codex_agent.jira.client import JiraClient
-from jira_codex_agent.jira.models import JiraIssue, adf_to_text
+from jira_codex_agent.jira.models import JiraIssue, JiraIssueFields, adf_to_text
 from jira_codex_agent.macos import SleepGuard
 from jira_codex_agent.projects import Project, ProjectStore, project_settings
 from jira_codex_agent.storage.database import Database, TaskState
 from jira_codex_agent.verify.checks import (CheckResult, check_fix_prompt, checks_section, failure_feedback,
                                             failure_signature, killed_by_timeout, run_check, timed_out)
+from jira_codex_agent.verify import acceptance as acceptance_check
+from jira_codex_agent.verify import risk as risk_check
 from jira_codex_agent.verify.images import changed_image_references, is_declared
 from jira_codex_agent.verify.ui_capture import CaptureResult, capture as capture_ui, capture_section
 
@@ -65,6 +70,12 @@ class Coder:
 # How the daemon's screenshot and layout pass appears in a report's tests.
 CAPTURE_COMMAND = 'UI capture (automation)'
 ISSUE_KEY = re.compile(r'\b[A-Z][A-Z0-9]+-\d+\b')
+LOCAL_PREFIX = 'LOCAL-'  # work queued by hand, without a Jira issue
+REVIEW_VERDICTS = ('accepted', 'changed', 'rejected')
+
+
+def is_local(key: str) -> bool:
+    return key.startswith(LOCAL_PREFIX)
 
 class Orchestrator:
     def __init__(
@@ -116,6 +127,7 @@ class Orchestrator:
         self._deciding: set[str] = set()
         self._baseline: dict[str, dict[str, dict]] = {}  # base commit → command → {ok, signature}
         self._background: set[asyncio.Task] = set()
+        self.sync_errors: dict[str, str] = {}  # project id → why its last Jira search failed
 
     # Projects
 
@@ -198,21 +210,24 @@ class Orchestrator:
                 issues = await self.jira.search(self.settings.jira_jql)
                 self.database.reconcile_queue([self._queue_item(issue, flag_field) for issue in issues])
                 return issues
-            issues, claimed = [], set()
-            for project in self.projects.list():
-                if not project.enabled:
-                    continue
+            issues, claimed, failures = [], set(), {}
+            enabled = [project for project in self.projects.list() if project.enabled]
+            for project in enabled:
                 try:
                     found = await self.jira.search(project.jira_jql)
                 except Exception as exc:
                     # A broken query must not archive that project's queue or stop the other projects.
-                    log.warning('Jira search for project %s failed: %s', project.id, exc)
+                    failures[project.id] = exc
+                    log.warning('Jira search for project %s failed: %r', project.id, exc)
                     continue
                 # An issue two queries match belongs to the first project in order.
                 own = [issue for issue in found if issue.key not in claimed]
                 claimed |= {issue.key for issue in own}
                 self.database.reconcile_queue([self._queue_item(issue, flag_field) for issue in own], project.id)
                 issues += own
+            self.sync_errors = {key: f'{type(exc).__name__}: {exc}'.rstrip(': ') for key, exc in failures.items()}
+            if failures and len(failures) == len(enabled):
+                raise next(iter(failures.values()))  # nothing synced: report it like a single query failing
             return issues
 
     @staticmethod
@@ -279,7 +294,7 @@ class Orchestrator:
                 return False
             task = pending[0]
             try:
-                issue = await self.jira.get_issue(task['issue_key'])
+                issue = await self._issue(task['issue_key'])
             except Exception as exc:
                 # A deleted or unreadable issue must not block the whole queue forever.
                 self._attempt_failed(task['issue_key'], f'Could not load Jira issue: {exc}')
@@ -302,7 +317,8 @@ class Orchestrator:
         if self.database.due_recovery():
             return True
         projects = {row["issue_key"]: row.get("project") for row in queued}
-        candidates = [item for item in issues if item.key in projects]
+        candidates = [self._local_issue(row["issue_key"]) for row in queued if is_local(row["issue_key"])]
+        candidates += [item for item in issues if item.key in projects]
         if not candidates:
             return False
         # Take turns between projects: the first queued issue of the project that started a task longest ago.
@@ -347,12 +363,22 @@ class Orchestrator:
             finished, planned = await self._guarded(issue.key, self._plan(issue, task, worktree))
             if not finished:
                 return
-            plan, area, questions = planned
-            if questions and self._deciding_enabled():
-                finished, _ = await self._guarded(issue.key, self._decide_plan(issue, task, worktree, plan, questions))
+            plan, area, questions, spec = planned
+            gate = bool(self._setting('spec_gate', True))
+            # Questions whose wrong answer would hurt (security, money, data) wait for a human; the rest may be decided.
+            high = [item for item in questions if item['risk'] == 'HIGH'] if gate else []
+            rest = [item for item in questions if item not in high]
+            if rest and self._deciding_enabled():
+                finished, _ = await self._guarded(issue.key, self._decide_plan(issue, task, worktree, plan, rest))
                 if not finished:
                     return
                 task = self.database.get_task(issue.key) or task
+            missing = [] if spec.get('ready', True) else [
+                str(item) for item in spec.get('missing') or [] if str(item).strip()] or [
+                'The planner judged the issue not ready but named nothing; describe the expected outcome.']
+            if gate and (missing or high):
+                self._hold_for_clarification(issue.key, missing, high)
+                return
         if not resume and split and area is None and self._available('plan'):
             self.database.update_task(issue.key, TaskState.CODING, phase='planning')
             finished, area = await self._guarded(issue.key, self._classify(issue, task, worktree))
@@ -619,12 +645,15 @@ class Orchestrator:
         commands = self._verify_commands()
         rounds = self._setting('verify_fix_rounds', 2)
         timeout = self._setting('verify_timeout_seconds', 1800)
+        criteria = self._json(self.database.get_task(key), 'acceptance')
+        asked_evidence = False  # weak acceptance evidence goes back to the agent once
         for attempt in range(rounds + 1):
             report = parse_report(result.final_message) if result.outcome == RunOutcome.SUCCEEDED else None
             if not report or not self._verifiable(report):
                 return result
             captures = (report.get('ui_captures') or []) if self._setting('ui_capture', True) else []
-            if not commands and not captures:
+            claimed = acceptance_check.items(report, criteria)
+            if not commands and not captures and not claimed:
                 return result
             promoted = report['status'] != 'COMPLETED'
             self.database.update_task(key, TaskState.CODING, phase='verifying')
@@ -650,6 +679,23 @@ class Orchestrator:
                     failures = [CheckResult(command=CAPTURE_COMMAND, ok=False, exit_code=1, output=shot.output)]
             report['tests'] = [test for test in report.get('tests') or [] if test.get('command') not in checked] + [
                 {'command': command, 'result': outcome} for command, outcome in checked.items()]
+            if not failures and claimed:
+                evidence, outputs = await self._acceptance_evidence(key, worktree, claimed, timeout)
+                report['acceptance'] = evidence
+                failing = [item for item in evidence if item['status'] == acceptance_check.FAILS]
+                weak = [item for item in evidence if item['status'] in acceptance_check.WEAK + (acceptance_check.NOT_RUN,)]
+                if (failing or (weak and not asked_evidence)) and attempt < rounds:
+                    asked_evidence = asked_evidence or bool(weak)
+                    self.database.update_task(key, TaskState.CODING, phase='fixing')
+                    self.database.append_event(key, 'lifecycle', f'{agent} strengthening acceptance evidence: '
+                                               f'{len(failing)} failing, {len(weak)} weak (round {attempt + 1}/{rounds})')
+                    result = await fix(acceptance_check.fix_prompt(acceptance_check.feedback(evidence, outputs),
+                                                                   self._contract()), result)
+                    continue
+                report['report'] = (report.get('report') or '').rstrip() + '\n\n' + acceptance_check.section(evidence)
+                if failing:
+                    failures = [CheckResult(command=item.get('command') or str(item.get('id')), ok=False, exit_code=1,
+                                            output=outputs.get(item.get('command', ''), '')) for item in failing]
             if not failures:
                 if promoted:
                     self.database.append_event(key, 'lifecycle', 'Checks blocked in the sandbox passed here; report upgraded to COMPLETED')
@@ -660,7 +706,7 @@ class Orchestrator:
                     report['report'] = (report.get('report') or '').rstrip() + '\n\n' + self._flaky_section(flaky)
                 return result.model_copy(update={'final_message': json.dumps(report, ensure_ascii=False)})
             failed = failures[-1].command
-            if attempt == rounds:
+            if attempt == rounds:  # an acceptance test still failing after its fix rounds ends here too
                 self.database.append_event(key, 'lifecycle', f'Local check still failing: {failed}')
                 report.update(status='PARTIAL', blockers=(report.get('blockers') or []) + [f'Local check failed: {failed}'])
                 return result.model_copy(update={'final_message': json.dumps(report, ensure_ascii=False)})
@@ -770,6 +816,11 @@ class Orchestrator:
 
     async def _run_on_base(self, key: str, sha: str, command: str, timeout: int) -> CheckResult | None:
         """Run a check in a shared detached worktree at the base commit; ignored files (dependencies) are kept."""
+        path = await self._prepare_base(key, sha, timeout)
+        return await run_check(command, path, timeout) if path else None
+
+    async def _prepare_base(self, key: str, sha: str, timeout: int) -> Path | None:
+        """The shared base worktree, reset to sha (untracked files from an earlier run removed) and set up."""
         root, repository = self._setting('worktree_root', None), self._setting('repository', None)
         if not root or not repository:
             return None
@@ -788,7 +839,45 @@ class Orchestrator:
             if not prepared.ok:
                 self.database.append_event(key, 'lifecycle', f'Base setup failed: {setup}\n{prepared.output}')
                 return None
-        return await run_check(command, path, timeout)
+        return path
+
+    async def _acceptance_evidence(self, key: str, worktree: Path, claimed: list[dict],
+                                   timeout: int) -> tuple[list[dict], dict[str, str]]:
+        """Run each criterion's test command on the change, then on the base commit with the test files copied in.
+
+        Only commands matching the project's approved patterns run: they come from the agent and run unsandboxed."""
+        patterns = list(self._setting('auto_approve_commands', None) or [])
+        evidence, outputs, here, there = [], {}, {}, {}
+        for item in claimed:
+            command = str(item.get('command') or '').strip()
+            if not command:
+                evidence.append({**item, 'status': acceptance_check.UNTESTED})
+            elif not acceptance_check.runnable(item, patterns):
+                evidence.append({**item, 'status': acceptance_check.NOT_RUN})
+            else:
+                if command not in here:
+                    result = await run_check(command, worktree, timeout)
+                    here[command] = result.ok
+                    outputs[command] = result.output
+                    self.database.append_event(key, 'check', f"acceptance {item.get('id')}: {command} → "
+                                               + ('PASS' if result.ok else 'FAIL') + ('' if result.ok else '\n' + result.output))
+                evidence.append({**item, 'status': acceptance_check.PASSES if here[command] else acceptance_check.FAILS})
+        passing = [item for item in evidence if item['status'] == acceptance_check.PASSES]
+        if passing and self._setting('baseline_checks', True) and (sha := await self._base_commit(worktree)):
+            base = await self._prepare_base(key, sha, timeout)
+            if base is not None:
+                files = acceptance_check.test_files(worktree, passing)
+                acceptance_check.copy_tests(worktree, base, files)
+                self.database.append_event(key, 'lifecycle', f'Running {len(passing)} acceptance test(s) on base '
+                                           f'{sha[:10]} with {len(files)} test file(s) copied in')
+                for item in passing:
+                    command = item['command'].strip()
+                    if command not in there:
+                        there[command] = (await run_check(command, base, timeout)).ok
+                    item['status'] = acceptance_check.PASSES_ON_BASE if there[command] else acceptance_check.PROVEN
+                    self.database.append_event(key, 'check', f"acceptance {item.get('id')} on base: {command} → "
+                                               + ('PASS (does not detect the change)' if there[command] else 'FAIL (as expected)'))
+        return evidence, outputs
 
     @staticmethod
     async def _git_output(cwd: Path, *args: str) -> str | None:
@@ -876,7 +965,7 @@ class Orchestrator:
                 continue
             text = ' '.join(report.get('blockers') or []) + ' ' + (report.get('summary') or '')
             needed = sorted(set(ISSUE_KEY.findall(text)) - {key})
-            if not needed or self._json(task, 'auto_resumed') == needed:
+            if is_local(key) or not needed or self._json(task, 'auto_resumed') == needed:
                 continue
             try:
                 issue = await self.jira.get_issue(key)
@@ -911,6 +1000,9 @@ class Orchestrator:
         parts = ['Continue the interrupted task in this existing worktree. Inspect and preserve existing changes, '
                  'finish remaining work and run only narrow checks; the automation reruns the full checks and UI capture.']
         report = json.loads(task['report']) if task.get('report') else None
+        if report and report.get('spec_gate'):
+            return ('Start the implementation in this worktree. The planner stopped before coding to ask for '
+                    'clarification; the answers are under HUMAN DECISIONS below and are authoritative.\n')
         if report and report.get('status') != 'COMPLETED':
             blockers = '; '.join(report.get('blockers') or [])
             parts.append(f"Your previous run ended {report['status']}" + (f': {blockers}' if blockers else '.'))
@@ -992,11 +1084,11 @@ class Orchestrator:
                                   decisions=self._json(task, 'decisions') + [decision])
 
     async def _decide_plan(self, issue: JiraIssue, task: dict, worktree: Path, plan: str | None,
-                           questions: list[str]) -> None:
+                           questions: list[dict]) -> None:
         """Settle the plan's open questions before anyone codes, so the coder starts with clear requirements."""
         self.database.update_task(issue.key, TaskState.CODING, phase='deciding')
-        asked = [{'id': f'p{index}', 'question': question, 'context': '', 'options': []}
-                 for index, question in enumerate(questions, 1)]
+        asked = [{'id': f'p{index}', 'question': item['question'], 'context': item.get('context', ''), 'options': []}
+                 for index, item in enumerate(questions, 1)]
         answers, summary = await self._decide(issue.key, self._task_text(issue, task), plan, asked, worktree)
         if answers:
             self._record_decisions(issue.key, answers, summary, 'plan')
@@ -1052,8 +1144,9 @@ class Orchestrator:
             key = task['issue_key']
             if key in self._deciding or any(item.get('by') == 'agent' for item in self._json(task, 'decisions')):
                 continue
-            if not (json.loads(task['report']) if task.get('report') else {}).get('questions'):
-                continue
+            report = json.loads(task['report']) if task.get('report') else {}
+            if not report.get('questions') or report.get('spec_gate'):
+                continue  # clarification the planner asked for is the human's
             self.database.append_event(key, 'lifecycle', 'Handing the open questions to the agent automatically')
             self.request_decide(key)
 
@@ -1070,7 +1163,7 @@ class Orchestrator:
     async def _decide_waiting_in_project(self, key: str) -> None:
         task = self.database.get_task(key) or {}
         questions = json.loads(task['report']).get('questions') or []
-        issue = await self.jira.get_issue(key)
+        issue = await self._issue(key)
         worktree = Path(task['worktree']) if task.get('worktree') and Path(task['worktree']).is_dir() \
             else Path(self.settings.repository)
         answers, summary = await self._decide(key, self._task_text(issue, task), task.get('plan'), questions, worktree)
@@ -1160,7 +1253,7 @@ class Orchestrator:
                         f"(stop at {threshold}%){reset}")
         return None
 
-    async def _plan(self, issue: JiraIssue, task: dict, worktree: Path) -> tuple[str | None, str | None, list[str]]:
+    async def _plan(self, issue: JiraIssue, task: dict, worktree: Path) -> tuple[str | None, str | None, list[dict], dict]:
         """Ask the planning agent for an implementation plan and the issue's area; the coder plans alone when it is
         unavailable."""
         name = self._pass_name('plan')
@@ -1170,12 +1263,44 @@ class Orchestrator:
         if not outcome.ok:
             self.database.append_event(issue.key, 'lifecycle', f'{name} plan unavailable; '
                                        f"{CODER_NAMES[self._role('backend')['agent']]} plans alone: {outcome.error}")
-            return None, None, []
+            return None, None, [], {'ready': True, 'missing': []}
         plan, area = plan_markdown(outcome.data), outcome.data.get('area')
-        self.database.update_task(issue.key, TaskState.CODING, plan=plan, area=area)
-        self.database.append_event(issue.key, 'lifecycle', f"{name} plan ready ({area or 'area unknown'}): "
-                                   + outcome.data.get('summary', ''))
-        return plan, area, [str(item) for item in outcome.data.get('questions') or [] if str(item).strip()]
+        criteria = [{'id': str(item.get('id') or f'AC{index}'), 'criterion': str(item.get('criterion') or '')}
+                    for index, item in enumerate(outcome.data.get('acceptance') or [], 1) if isinstance(item, dict)]
+        self.database.update_task(issue.key, TaskState.CODING, plan=plan, area=area, acceptance=criteria or None)
+        self.database.append_event(issue.key, 'lifecycle', f"{name} plan ready ({area or 'area unknown'}, "
+                                   f"{len(criteria)} acceptance criteria): " + outcome.data.get('summary', ''))
+        questions = []
+        for item in outcome.data.get('questions') or []:
+            text = question_text(item).strip()
+            if text:
+                questions.append({'question': text, 'risk': item.get('risk') if isinstance(item, dict)
+                                  and item.get('risk') in RISKS else 'MEDIUM',
+                                  'context': str(item.get('context') or '') if isinstance(item, dict) else ''})
+        spec = outcome.data.get('spec') if isinstance(outcome.data.get('spec'), dict) else {'ready': True, 'missing': []}
+        return plan, area, questions, spec
+
+    def _hold_for_clarification(self, key: str, missing: list[str], high: list[dict]) -> None:
+        """Stop before coding: the issue lacks core information or has questions too risky for an agent to decide.
+
+        The questions appear like a coder's, so answering them resumes the task in its worktree with the plan."""
+        questions = [{'id': f's{index}', 'question': text, 'context': 'The planner found this missing from the issue.',
+                      'options': []} for index, text in enumerate(missing, 1)]
+        questions += [{'id': f'h{index}', 'question': item['question'],
+                       'context': ('High-risk decision, left to a human. ' + item.get('context', '')).strip(),
+                       'options': []} for index, item in enumerate(high, 1)]
+        listed = '\n'.join(f"- {item['question']}" for item in questions)
+        report = {'status': 'NEEDS_HUMAN_REVIEW', 'spec_gate': True,
+                  'summary': f'The issue needs clarification before coding ({len(questions)} question(s)).',
+                  'blockers': [], 'questions': questions, 'sandbox_blocked_only': False, 'tests': [], 'acceptance': [],
+                  'screenshots': [], 'images': [], 'ui_captures': [], 'branch': '',
+                  'report': f'## Cần làm rõ trước khi code\nPlanner dừng trước khi code vì:\n{listed}\n\n'
+                            'Trả lời các câu hỏi (hoặc bổ sung ticket rồi Retry) để agent bắt đầu với kế hoạch đã có.'}
+        error = f'Needs clarification: {len(questions)} question(s) before coding'
+        self.database.update_task(key, TaskState.NEEDS_HUMAN, report=report, error=error, phase=None, attempts=0,
+                                  next_attempt_at=None)
+        self.database.append_event(key, 'lifecycle', error)
+        self.notify(f'{key}: needs clarification', f'{len(questions)} question(s) before coding')
 
     async def _classify(self, issue: JiraIssue, task: dict, worktree: Path) -> str | None:
         """Ask whether the issue is frontend, backend or full-stack work; None leaves it all to the backend agent."""
@@ -1305,15 +1430,19 @@ class Orchestrator:
             error = (status or 'No status reported') + (f': {blockers}' if blockers else '')
         summary = (report or {}).get('summary') or result.final_message
         decisions = self._json(self.database.get_task(key), 'decisions')
+        risk, tree = self._assess_risk(key, report, decisions), self._snapshot_tree(key)
         agent_decided = sum(len(item.get('answers') or []) for item in decisions if item.get('by') == 'agent')
         if report and agent_decided:
             report = {**report, 'report': (report.get('report') or '').rstrip() + '\n\n' + decisions_report(decisions)}
             self.database.append_event(key, 'lifecycle', f'{agent_decided} decision(s) made by the agent; listed in the report for review')
         self.database.append_event(key, 'lifecycle', f'Task {state.value}: {error or summary}')
         self.database.update_task(key, state, session_id=result.session_id, result=result.model_dump(mode="json"),
-                                  report=report, error=error, attempts=0, next_attempt_at=None,
-                                  **({'review': review} if review is not None else {}))
+                                  report=report, error=error, attempts=0, next_attempt_at=None, risk=risk,
+                                  agent_tree=tree, **({'review': review} if review is not None else {}))
+        if risk:
+            self.database.append_event(key, 'lifecycle', f"Review risk {risk['level']}: " + '; '.join(risk['reasons']))
         self.notify(f'{key}: ' + ('ready for review' if state == TaskState.REVIEW else 'needs you')
+                    + (' · HIGH risk' if risk and risk['level'] == 'HIGH' else '')
                     + (f' · {agent_decided} agent decision(s) to check' if agent_decided else ''),
                     error or summary or 'Codex finished')
         return state
@@ -1378,6 +1507,136 @@ class Orchestrator:
             self.database.append_event(key, 'lifecycle', f'{len(undeclared)} image(s) used but not listed in the report: '
                                        + '; '.join(undeclared))
         return {**report, 'images': images} if images else report
+
+    def _worktree(self, key: str) -> Path | None:
+        worktree = (self.database.get_task(key) or {}).get('worktree')
+        return Path(worktree) if worktree and Path(worktree).is_dir() else None
+
+    def _assess_risk(self, key: str, report: dict | None, decisions: list[dict]) -> dict | None:
+        """How carefully the human should review: the files touched, weak acceptance evidence, risky agent decisions."""
+        worktree = self._worktree(key)
+        if worktree is None:
+            return None
+        extra, raise_to = [], None
+        weak = [item.get('id') for item in (report or {}).get('acceptance') or []
+                if item.get('status') in acceptance_check.WEAK + (acceptance_check.NOT_RUN, acceptance_check.FAILS)]
+        if weak:
+            extra.append(f"acceptance criteria without proof: {', '.join(str(item) for item in weak)}")
+            raise_to = 'MEDIUM'
+        risky = [answer['question'] for decision in decisions if decision.get('by') == 'agent'
+                 for answer in decision.get('answers') or [] if answer.get('risk') == 'HIGH']
+        if risky:
+            extra.append(f'{len(risky)} HIGH-risk decision(s) made by the agent')
+            raise_to = 'HIGH'
+        patterns = list(self.project.risk_patterns) if self.project else []
+        return risk_check.assess(risk_check.changed_files(worktree), patterns, raise_to=raise_to, extra_reasons=extra)
+
+    @staticmethod
+    def _tree_of(worktree: Path) -> str | None:
+        """The git tree of everything in the worktree (tracked and untracked), without touching its index."""
+        with tempfile.TemporaryDirectory() as folder:
+            env = {**os.environ, 'GIT_INDEX_FILE': str(Path(folder) / 'index')}
+            try:
+                subprocess.run(['git', 'read-tree', 'HEAD'], cwd=worktree, env=env, check=True, capture_output=True,
+                               timeout=60)
+                subprocess.run(['git', 'add', '-A', '--', '.', ':!.ui-evidence'], cwd=worktree, env=env, check=True,
+                               capture_output=True, timeout=120)
+                return subprocess.run(['git', 'write-tree'], cwd=worktree, env=env, check=True, capture_output=True,
+                                      text=True, timeout=60).stdout.strip() or None
+            except (OSError, subprocess.SubprocessError):
+                return None
+
+    def _snapshot_tree(self, key: str) -> str | None:
+        worktree = self._worktree(key)
+        return self._tree_of(worktree) if worktree else None
+
+    def finish_review(self, key: str, verdict: str, reason: str | None = None) -> dict:
+        """Record the human's verdict and how much they changed the agent's work, then close the task."""
+        if verdict not in REVIEW_VERDICTS:
+            raise ValueError(f"Verdict must be one of {', '.join(REVIEW_VERDICTS)}")
+        task = self.database.get_task(key)
+        if not task or task['state'] not in ('review', 'needs_human'):
+            raise ValueError('Task is not awaiting review')
+        outcome: dict = {'verdict': verdict, 'reason': (reason or '').strip() or None,
+                         'at': datetime.now(timezone.utc).isoformat(), 'from_state': task['state']}
+        # A task whose project was removed still closes; only the change measurement is skipped.
+        scope = self.in_project(key) if self.projects is not None and task.get('project') \
+            and self.projects.get(task['project']) else nullcontext()
+        with scope:
+            worktree = self._worktree(key)
+            if worktree and task.get('agent_tree') and (now := self._tree_of(worktree)):
+                outcome['human_changes'] = self._tree_diff(worktree, task['agent_tree'], now)
+            if worktree and task.get('agent_tree'):
+                outcome['agent_changes'] = self._tree_diff(worktree, 'HEAD^{tree}', task['agent_tree'])
+        self.database.update_task(key, TaskState.DONE, review_outcome=outcome)
+        changes = outcome.get('human_changes') or {}
+        self.database.append_event(key, 'lifecycle', f'Review finished: {verdict}'
+                                   + (f" ({changes.get('files', 0)} file(s), +{changes.get('insertions', 0)}"
+                                      f"/-{changes.get('deletions', 0)} changed by you)" if changes else '')
+                                   + (f" — {outcome['reason']}" if outcome['reason'] else ''))
+        return outcome
+
+    @staticmethod
+    def _tree_diff(worktree: Path, old: str, new: str) -> dict:
+        try:
+            text = subprocess.run(['git', 'diff', '--shortstat', old, new], cwd=worktree, capture_output=True,
+                                  text=True, timeout=60, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        numbers = {name: int(value) for value, name in re.findall(r'(\d+) (file|insertion|deletion)', text)}
+        return {'files': numbers.get('file', 0), 'insertions': numbers.get('insertion', 0),
+                'deletions': numbers.get('deletion', 0)}
+
+    def takeover(self, key: str) -> dict:
+        """The worktree and the command that reopens the coding agent's own session there, for a human to continue."""
+        task = self.database.get_task(key)
+        if not task or not task.get('worktree') or not Path(task['worktree']).is_dir():
+            raise ValueError('Task has no worktree to take over')
+        agents = json.loads(task.get('agents') or '{}')
+        sessions = json.loads(task.get('agent_sessions') or '{}')
+        role = 'frontend' if task.get('phase') == 'frontend' or ('frontend' in sessions and task.get('area') == 'frontend') \
+            else 'backend'
+        agent = (agents.get(role) or {}).get('agent') or self._role(role)['agent']
+        session = task.get('session_id') if agent == 'codex' else sessions.get(role)
+        settings = self._settings
+        if agent == 'codex':
+            argv = [settings.codex_command, 'resume', session] if session else [settings.codex_command]
+        elif agent == 'claude':
+            argv = [settings.claude_command, '--resume', session] if session else [settings.claude_command]
+        elif agent == 'antigravity':
+            argv = [settings.antigravity_command, '--conversation', session] if session else [settings.antigravity_command]
+        else:
+            argv = []
+        self.database.append_event(key, 'lifecycle', f'Taken over by a human in {CODER_NAMES.get(agent, agent)}'
+                                   + (f' session {session}' if session else ''))
+        return {'worktree': task['worktree'], 'agent': agent, 'session': session,
+                'command': shlex.join(argv) if argv else ''}
+
+    # Local tasks
+
+    def queue_local(self, prompt: str, title: str | None = None, project: str | None = None) -> str:
+        """Queue work without a Jira issue in a project's repository (the first enabled one by default)."""
+        prompt = prompt.strip()
+        if not prompt:
+            raise ValueError('The prompt is empty')
+        if self.projects is not None:
+            enabled = [item for item in self.projects.list() if item.enabled]
+            chosen = next((item for item in enabled if item.id == project), None) if project else (enabled[0] if enabled else None)
+            if chosen is None:
+                raise ValueError(f"No enabled project '{project}'" if project else 'No enabled project')
+            project = chosen.id
+        key = self.database.create_local_task(project, (title or prompt.splitlines()[0])[:120], prompt)
+        self.database.append_event(key, 'lifecycle', 'Queued by hand without a Jira issue')
+        self.wake_event.set()
+        return key
+
+    def _local_issue(self, key: str) -> JiraIssue:
+        task = self.database.get_task(key) or {}
+        return JiraIssue(id=key, key=key, fields=JiraIssueFields(summary=task.get('summary') or key,
+                                                                description=task.get('description') or ''))
+
+    async def _issue(self, key: str) -> JiraIssue:
+        return self._local_issue(key) if is_local(key) else await self.jira.get_issue(key)
 
     @staticmethod
     def _worktree_files(root: Path) -> list[str]:

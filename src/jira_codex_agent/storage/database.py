@@ -50,6 +50,11 @@ MIGRATED_COLUMNS = {
     "agents": "TEXT",
     "agent_sessions": "TEXT",  # CLI coding sessions to resume, by role: {backend|frontend: id} (JSON)
     "recheck": "INTEGER NOT NULL DEFAULT 0",  # 1: the next resume only reruns checks and UI capture, no agent turn
+    # Human verdict when the review is finished: {verdict: accepted|changed|rejected, reason, human_changes, at} (JSON)
+    "review_outcome": "TEXT",
+    "risk": "TEXT",  # how carefully to review: {level: LOW|MEDIUM|HIGH, reasons, files} (JSON)
+    "agent_tree": "TEXT",  # git tree of the worktree when the agent handed off, to measure later human edits
+    "acceptance": "TEXT",  # the planner's acceptance criteria [{id, criterion}] (JSON)
     "project": "TEXT",  # id of the project whose query found the issue; its repository holds the worktree
     "auto_resumed": "TEXT",  # issue keys this task was last resumed for automatically once they were done (JSON list)
 }
@@ -176,12 +181,14 @@ class Database:
         allowed = {"worktree", "session_id", "result", "error", "progress", "attempts", "next_attempt_at",
                    "report", "retry_note", "prompt", "blocked_reason", "plan", "review",
                    "claude_usage", "phase", "area", "claude_session_id", "backend_report", "decisions", "declined_approvals",
-                   "allowed_approvals", "agents", "agent_sessions", "recheck", "auto_resumed"}
+                   "allowed_approvals", "agents", "agent_sessions", "recheck", "auto_resumed", "review_outcome", "risk",
+                   "agent_tree", "acceptance", "description"}
         invalid = set(fields) - allowed
         if invalid:
             raise ValueError(f"Unsupported fields: {sorted(invalid)}")
         values = {key: json.dumps(value) if key in ("result", "report", "review", "claude_usage", "decisions", "declined_approvals",
-                                     "allowed_approvals", "backend_report", "agents", "agent_sessions", "auto_resumed")
+                                     "allowed_approvals", "backend_report", "agents", "agent_sessions", "auto_resumed",
+                                     "review_outcome", "risk", "acceptance")
                   and value is not None else value
                   for key, value in fields.items()}
         values.update(state=state.value, updated_at=_now())
@@ -228,7 +235,8 @@ class Database:
         items = [issue if isinstance(issue, dict) else {"key": issue[0], "summary": issue[1]} for issue in issues]
         keys = {item["key"] for item in items}
         with self.connect() as db:
-            waiting = "SELECT issue_key FROM tasks WHERE state IN ('queued','blocked')"
+            # Local tasks (LOCAL-n) were never in a Jira query; no snapshot archives them.
+            waiting = "SELECT issue_key FROM tasks WHERE state IN ('queued','blocked') AND issue_key NOT LIKE 'LOCAL-%'"
             rows = db.execute(waiting + " AND project IS ?", (project,)) if project else db.execute(waiting)
             for row in rows.fetchall():
                 if row[0] not in keys:
@@ -260,6 +268,7 @@ class Database:
                    progress=NULL, report=NULL, prompt=NULL, plan=NULL, review=NULL, claude_usage=NULL, phase=NULL, area=NULL,
                    claude_session_id=NULL, backend_report=NULL, decisions=NULL,
                    declined_approvals=NULL, allowed_approvals=NULL, agents=NULL, agent_sessions=NULL,
+                   review_outcome=NULL, risk=NULL, agent_tree=NULL, acceptance=NULL,
                    attempts=0, next_attempt_at=NULL,
                    retry_note=?, updated_at=? WHERE issue_key=?""",
                 (state.value, retry_note, _now(), issue_key))
@@ -297,6 +306,35 @@ class Database:
         with self.connect() as db:
             db.execute("PRAGMA incremental_vacuum")
         return removed
+
+    def create_local_task(self, project: str | None, summary: str, description: str) -> str:
+        """Queue work that has no Jira issue, e.g. to try a prompt or an agent. Returns its key, LOCAL-<n>."""
+        now = _now()
+        with self.connect() as db:
+            numbers = [int(row[0].split('-', 1)[1]) for row in
+                       db.execute("SELECT issue_key FROM tasks WHERE issue_key LIKE 'LOCAL-%'") if row[0][6:].isdigit()]
+            key = f'LOCAL-{max(numbers, default=0) + 1}'
+            db.execute("""INSERT INTO tasks(issue_key,summary,state,description,issue_type,project,created_at,updated_at)
+                          VALUES (?,?,?,?,?,?,?,?)""", (key, summary, 'queued', description, 'Local', project, now, now))
+        return key
+
+    def review_stats(self) -> list[dict]:
+        """Human review verdicts grouped by project and coding agent, for acceptance rates."""
+        with self.connect() as db:
+            rows = db.execute("SELECT project, agents, review_outcome, risk FROM tasks WHERE review_outcome IS NOT NULL")
+            stats: dict[tuple, dict] = {}
+            for row in rows.fetchall():
+                outcome = json.loads(row['review_outcome'])
+                agents = json.loads(row['agents'] or '{}')
+                coder = ' + '.join(sorted({entry.get('agent', '?') for role, entry in agents.items()
+                                           if role in ('backend', 'frontend')})) or 'unknown'
+                entry = stats.setdefault((row['project'] or '-', coder), {
+                    'project': row['project'] or '-', 'coder': coder, 'accepted': 0, 'changed': 0, 'rejected': 0,
+                    'human_lines': 0})
+                entry[outcome.get('verdict', 'accepted')] = entry.get(outcome.get('verdict', 'accepted'), 0) + 1
+                changes = outcome.get('human_changes') or {}
+                entry['human_lines'] += changes.get('insertions', 0) + changes.get('deletions', 0)
+            return sorted(stats.values(), key=lambda item: (item['project'], item['coder']))
 
     def adopt_unassigned(self, project: str) -> int:
         """Give tasks from before projects existed to the project the old configuration became."""

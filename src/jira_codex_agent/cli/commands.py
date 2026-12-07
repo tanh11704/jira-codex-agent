@@ -141,6 +141,52 @@ def delete(issue_key: str) -> None:
     typer.echo(f'{issue_key.upper()} deleted.')
 
 
+@app.command()
+def done(issue_key: str,
+         verdict: str = typer.Option('accepted', '--verdict', '-v', help='accepted | changed | rejected'),
+         reason: str = typer.Option('', '--reason', '-r', help='Why, in a few words (kept for the stats)')) -> None:
+    """Finish the review of a task and record your verdict and how much you changed."""
+    _checked(f'review_done:{issue_key.upper()}', verdict=verdict, reason=reason)
+    typer.echo(f'{issue_key.upper()} closed as {verdict}.')
+
+
+@app.command()
+def stats() -> None:
+    """Review verdicts per project and coding agent: how often agent work is accepted as is."""
+    rows = _checked('stats')['stats']
+    if not rows:
+        typer.echo('No finished reviews yet. Close tasks with `jira-codex-agent done KEY --verdict ...`.')
+        return
+    typer.echo(f"{'project':<16} {'coder':<22} {'as is':>6} {'edited':>7} {'reject':>7} {'accept%':>8} {'lines you changed':>18}")
+    for row in rows:
+        total = row['accepted'] + row['changed'] + row['rejected']
+        rate = 100 * row['accepted'] / total if total else 0
+        typer.echo(f"{row['project']:<16} {row['coder']:<22} {row['accepted']:>6} {row['changed']:>7} "
+                   f"{row['rejected']:>7} {rate:>7.0f}% {row['human_lines']:>18}")
+
+
+@app.command()
+def takeover(issue_key: str, open_now: bool = typer.Option(True, '--open/--print',
+                                                         help='Start the agent here, or only print the command')) -> None:
+    """Continue a task yourself in the coding agent's own session, inside its worktree."""
+    info = _checked(f'takeover:{issue_key.upper()}')
+    command = info.get('command') or ''
+    if not open_now or not command:
+        typer.echo(f"cd {info['worktree']}" + (f' && {command}' if command else ''))
+        return
+    os.chdir(info['worktree'])
+    os.execvp('/bin/zsh', ['/bin/zsh', '-lc', command])
+
+
+@app.command()
+def run(prompt: str = typer.Argument(..., help='What to do, as you would write a Jira description'),
+        title: str = typer.Option('', '--title', '-t'),
+        project: str = typer.Option('', '--project', '-p', help='Project id; default the first enabled one')) -> None:
+    """Queue work without a Jira issue (LOCAL-n), e.g. to try a prompt or an agent. It runs like any task."""
+    key = _checked('run', prompt=prompt, title=title or None, project=project or None)['key']
+    typer.echo(f'Queued {key}. Follow it with `jira-codex-agent tasks`; remove it with `delete {key}`.')
+
+
 @app.command('prune-history')
 def prune_history() -> None:
     """Apply the history retention window now."""

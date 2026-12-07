@@ -11,8 +11,8 @@ STATUSES = ("COMPLETED", "PARTIAL", "BLOCKED_BRANCH", "BLOCKED_DEPENDENCY", "NEE
 REPORT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["status", "summary", "blockers", "questions", "sandbox_blocked_only", "tests", "screenshots", "images",
-                 "ui_captures", "branch", "report"],
+    "required": ["status", "summary", "blockers", "questions", "sandbox_blocked_only", "tests", "acceptance",
+                 "screenshots", "images", "ui_captures", "branch", "report"],
     "properties": {
         "status": {"type": "string", "enum": list(STATUSES)},
         "summary": {"type": "string", "description": "One or two sentences on the resulting behaviour"},
@@ -33,6 +33,20 @@ REPORT_SCHEMA = {
             "type": "object", "additionalProperties": False, "required": ["command", "result"],
             "properties": {"command": {"type": "string"},
                            "result": {"type": "string", "enum": ["PASS", "FAIL", "BLOCKED"]}}}},
+        "acceptance": {"type": "array", "description": (
+            "One item per acceptance criterion (the plan's, else those you derived from the issue): the automated "
+            "tests that prove it. The automation reruns each command here and on the base commit with your test "
+            "files copied in; it must pass here and fail there"), "items": {
+            "type": "object", "additionalProperties": False, "required": ["id", "criterion", "tests", "command", "note"],
+            "properties": {
+                "id": {"type": "string", "description": "The criterion id, e.g. AC1"},
+                "criterion": {"type": "string"},
+                "tests": {"type": "array", "items": {"type": "string"},
+                          "description": "Worktree-relative test files that cover it"},
+                "command": {"type": "string", "description": (
+                    "A narrow shell command that runs only those tests from the worktree root, e.g. "
+                    "npx vitest run src/x.test.ts or ./mvnw -q test -Dtest=XTest; empty when not testable")},
+                "note": {"type": "string", "description": "Why it has no automated test, else empty"}}}},
         "screenshots": {"type": "array", "items": {"type": "string"},
                         "description": "Worktree-relative PNG paths under .ui-evidence/ of changed screens; empty when no UI changed"},
         "images": {"type": "array", "description": "Every image slot in changed UI; empty when none", "items": {
@@ -62,6 +76,7 @@ No human is watching this run. {wait}Prefer actions that work inside the workspa
 Your final message must be JSON matching the provided output schema. Put the complete human report (in {language}, following the FINAL REPORT format) in "report".
 When a product, security or scope decision is missing, ask it in "questions": one decision per item, written in {language}, with the context you found and the concrete options you would accept. A human answers them later and you resume this same session and worktree, so leave the work in a resumable state.
 Write "summary", "blockers", "questions" and the report in {language}.
+Fill "acceptance": prove every acceptance criterion with a focused automated test that fails without your change, and give a narrow command that runs just those tests. The automation runs each command (only commands matching the project's approved patterns) here and on the base commit with your test files copied in: it must pass here and fail there, otherwise the test does not prove the criterion.
 "blockers" lists only what a human or another issue must provide. Never put there: checks your sandbox could not run (mark them BLOCKED in "tests"; the automation reruns its local checks outside the sandbox), screenshots of UI you did not change in this run, or test flakiness outside your change. When an acceptance criterion needs a module or service that does not exist yet and no Jira link names the issue that builds it, do not stop at PARTIAL: ask in "questions" whether to deliver it now behind an interface or stub, or to defer that criterion to a follow-up issue. When a linked unfinished issue provides it, use BLOCKED_DEPENDENCY.
 "status" is COMPLETED only when the implementation and relevant executable checks are complete. Use BLOCKED_DEPENDENCY when the work needs another unfinished issue, BLOCKED_BRANCH for branch/worktree problems, NEEDS_HUMAN_REVIEW for missing product/security decisions, otherwise PARTIAL. Any status other than COMPLETED sends the task to the human queue and the automation moves on to the next issue."""
 
@@ -82,9 +97,10 @@ def parse_report(message: str) -> dict | None:
             data.setdefault("screenshots", [])
             data.setdefault("images", [])
             data.setdefault("ui_captures", [])
+            data.setdefault("acceptance", [])
             return data
     match = re.search(r"Status:\s*\**\s*([A-Z_]+)", message)
     if match and match.group(1) in STATUSES:
-        return {"status": match.group(1), "summary": "", "blockers": [], "questions": [], "tests": [], "screenshots": [], "images": [], "ui_captures": [], "branch": "",
+        return {"status": match.group(1), "summary": "", "blockers": [], "questions": [], "tests": [], "acceptance": [], "screenshots": [], "images": [], "ui_captures": [], "branch": "",
                 "report": message}
     return None

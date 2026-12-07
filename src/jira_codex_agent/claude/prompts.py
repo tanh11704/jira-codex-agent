@@ -12,9 +12,24 @@ AREA_RULES = """Classify the issue by the code it needs changed:
 PLAN_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["area", "summary", "steps", "files", "tests", "risks", "questions"],
+    "required": ["area", "summary", "spec", "acceptance", "steps", "files", "tests", "risks", "questions"],
     "properties": {
         "area": AREA_PROPERTY,
+        "spec": {"type": "object", "additionalProperties": False, "required": ["ready", "missing"],
+                 "description": "Whether the issue says enough to build the right thing",
+                 "properties": {
+                     "ready": {"type": "boolean", "description": (
+                         "false only when core information is missing that neither the issue, the specs nor the "
+                         "existing code settle: who the user is, what outcome they need, or a rule the change must "
+                         "enforce. Details a reasonable implementer can infer do not make it unready")},
+                     "missing": {"type": "array", "items": {"type": "string"},
+                                 "description": "Each missing piece as a question a product owner can answer; empty when ready"}}},
+        "acceptance": {"type": "array", "description": (
+            "Observable, testable acceptance criteria the change must meet: those the issue states plus those implied "
+            "by it. Each becomes at least one automated test"), "items": {
+            "type": "object", "additionalProperties": False, "required": ["id", "criterion"],
+            "properties": {"id": {"type": "string", "description": "AC1, AC2, ..."},
+                           "criterion": {"type": "string", "description": "Given/when/then or one observable outcome"}}}},
         "summary": {"type": "string", "description": "What the change achieves, in one or two sentences"},
         "steps": {"type": "array", "items": {"type": "string"},
                   "description": "Ordered implementation steps naming concrete files, symbols and patterns to reuse"},
@@ -22,10 +37,23 @@ PLAN_SCHEMA = {
         "tests": {"type": "array", "items": {"type": "string"},
                   "description": "Tests to add and exact commands to run"},
         "risks": {"type": "array", "items": {"type": "string"}},
-        "questions": {"type": "array", "items": {"type": "string"},
-                      "description": "Missing product or security decisions; empty when none"},
+        "questions": {"type": "array", "description": "Missing product or security decisions; empty when none",
+                      "items": {"type": "object", "additionalProperties": False,
+                                "required": ["question", "risk", "context"],
+                                "properties": {
+                                    "question": {"type": "string"},
+                                    "risk": {"type": "string", "enum": ["LOW", "MEDIUM", "HIGH"], "description": (
+                                        "Impact of answering it wrong: HIGH for security, authorization, tenant "
+                                        "isolation, personal data, money, grading or data integrity; MEDIUM for "
+                                        "rework or a confusing workflow; LOW for cosmetic or easy to change")},
+                                    "context": {"type": "string", "description": "What you found and the options you see"}}}},
     },
 }
+
+
+def question_text(item) -> str:
+    """Plan questions were plain strings before they carried a risk."""
+    return str(item.get('question', '')) if isinstance(item, dict) else str(item)
 
 CLASSIFY_SCHEMA = {
     "type": "object",
@@ -96,7 +124,7 @@ def plan_prompt(task: str, instructions: str) -> str:
 
 Explore the repository read-only: project rules (AGENTS.md, CLAUDE.md, RULES.md, CONTRIBUTING.md, README.md), relevant specs, contracts and the nearby code and tests. Do not modify any file.
 Produce a concrete plan: ordered steps naming the exact files, classes and functions to change, the existing patterns to copy (with paths), contract/migration/UI impact, tests to add and the exact commands to verify.
-For UI work, name the shared layout and control primitives to reuse (form grid, inputs, Button with hover/focus/disabled/pending states), how the screen lays out at 360 and 1280 px, its visual treatment (header, cards, icons from the portal's icon library, badges, and each image slot with its source, asset path and aspect ratio; existing repository assets first), and which screens and states to declare in "ui_captures" with the API data each one needs. Keep it focused on this issue. Note risks, and list missing product or security decisions under questions instead of inventing them. Write in English.
+For UI work, name the shared layout and control primitives to reuse (form grid, inputs, Button with hover/focus/disabled/pending states), how the screen lays out at 360 and 1280 px, its visual treatment (header, cards, icons from the portal's icon library, badges, and each image slot with its source, asset path and aspect ratio; existing repository assets first), and which screens and states to declare in "ui_captures" with the API data each one needs. Keep it focused on this issue. Note risks, and list missing product or security decisions under questions instead of inventing them, each with the risk of getting it wrong. Judge honestly whether the issue is ready to build ("spec"), and write the acceptance criteria every one of which the implementer must prove with an automated test. Write in English.
 For full-stack issues, order the backend steps before the frontend steps: one agent implements the backend first, another the UI on top of it.
 
 {AREA_RULES}
@@ -153,10 +181,14 @@ def merge_reports(backend: dict, frontend: dict, backend_agent: str = 'Codex',
 def plan_markdown(plan: dict) -> str:
     def bullets(items: list[str], ordered: bool = False) -> str:
         return '\n'.join(f"{f'{i}.' if ordered else '-'} {item}" for i, item in enumerate(items, 1)) or '- (none)'
+    criteria = [f"{item.get('id')}: {item.get('criterion')}" for item in plan.get('acceptance') or []]
+    questions = [question_text(item) + (f" [{item.get('risk')}]" if isinstance(item, dict) else '')
+                 for item in plan.get('questions') or []]
     return (f"{plan.get('summary', '').strip()}\n\n### Steps\n{bullets(plan.get('steps') or [], True)}"
             f"\n\n### Files\n{bullets(plan.get('files') or [])}\n\n### Tests\n{bullets(plan.get('tests') or [])}"
+            f"\n\n### Acceptance criteria\n{bullets(criteria)}"
             f"\n\n### Risks\n{bullets(plan.get('risks') or [])}"
-            f"\n\n### Open questions\n{bullets(plan.get('questions') or [])}")
+            f"\n\n### Open questions\n{bullets(questions)}")
 
 
 def plan_section(plan: str) -> str:

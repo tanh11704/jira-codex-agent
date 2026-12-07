@@ -106,7 +106,7 @@ class ControlServer:
                 if not self.orchestrator:
                     raise ValueError('Jira synchronization unavailable')
                 issues = await self.orchestrator.sync_jira()
-                response = {'count': len(issues)}
+                response = {'count': len(issues), 'errors': self.orchestrator.sync_errors}
             elif command == 'stop':
                 if not self.orchestrator:
                     raise ValueError('Daemon stop unavailable')
@@ -163,6 +163,18 @@ class ControlServer:
                 if self.orchestrator:
                     self.orchestrator.wake_event.set()
                 response = {'accepted': True, 'paused': self.database.is_paused()}
+            elif command.startswith('takeover:'):
+                if not self.orchestrator:
+                    raise ValueError('Agent is not running')
+                response = self.orchestrator.takeover(command.split(':', 1)[1])
+            elif command == 'run':
+                # Work without a Jira issue: {"prompt", "title"?, "project"?}
+                if not self.orchestrator:
+                    raise ValueError('Agent is not running')
+                response = {'key': self.orchestrator.queue_local(request.get('prompt') or '', request.get('title'),
+                                                                 request.get('project'))}
+            elif command == 'stats':
+                response = {'stats': self.database.review_stats()}
             elif command == "review":
                 response = {"tasks": self.database.list_tasks(TaskState.REVIEW)}
             elif command.startswith(('review_done:', 'delete_worktree:')):
@@ -171,9 +183,13 @@ class ControlServer:
                 if not task:
                     raise ValueError('Task not found')
                 if action == 'review_done':
-                    if task['state'] not in ('review', 'needs_human'):
+                    # "verdict": accepted (as is) | changed (accepted after your edits) | rejected; "reason" optional.
+                    if self.orchestrator:
+                        self.orchestrator.finish_review(key, request.get('verdict') or 'accepted', request.get('reason'))
+                    elif task['state'] not in ('review', 'needs_human'):
                         raise ValueError('Task is not awaiting review')
-                    self.database.update_task(key, TaskState.DONE)
+                    else:
+                        self.database.update_task(key, TaskState.DONE)
                 else:
                     if task['state'] not in ('failed', 'done', 'needs_human', 'skipped'):
                         raise ValueError('Only finished tasks can be cleaned up; use discard for others')

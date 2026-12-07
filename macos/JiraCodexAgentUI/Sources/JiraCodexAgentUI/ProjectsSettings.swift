@@ -136,7 +136,18 @@ private struct ProjectEditor: View {
             } header: {
                 Text("UI screenshots and approvals")
             } footer: {
-                Text("Turn screenshots off for repositories without a web UI. The list below holds command patterns approved without you, one per line, * matches anything (e.g. ./mvnw *, make check). Commands with ;, |, redirects, & or $( ) never match.")
+                Text("Turn screenshots off for repositories without a web UI. The list below holds command patterns approved without you, one per line, * matches anything (e.g. ./mvnw *, npx vitest run *). Acceptance-test commands from the agent's report run outside its sandbox only when they match one of these. Commands with ;, |, redirects, & or $( ) never match.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                TextEditor(text: $project.riskPatterns)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minHeight: 50)
+                    .accessibilityLabel("Path patterns that make a change high risk, one per line")
+            } header: {
+                Text("High-risk paths")
+            } footer: {
+                Text("Besides auth, tenant, personal data, payments and migrations (always HIGH), changes to these paths are labelled HIGH risk for review, e.g. src/grading/*. One pattern per line.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {

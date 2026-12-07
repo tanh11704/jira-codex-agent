@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     repository: Path | None = None
     base_branch: str = "main"
     report_language: str = "Vietnamese"
+    # With planning on, an issue the planner judges unclear, or a plan question rated HIGH risk, waits for a human
+    # before coding; other plan questions may still go to the decision agent.
+    spec_gate: bool = True
     worktree_root: Path = Path("~/.local/share/jira-codex-agent/worktrees")
     data_dir: Path = Path("~/.local/share/jira-codex-agent")
     socket_path: Path = Path("~/.local/share/jira-codex-agent/agent.sock")

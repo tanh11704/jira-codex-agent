@@ -17,6 +17,7 @@ struct ProjectConfig: Identifiable, Equatable {
     var baselineSetupCommand = ""
     var autoApproveCommands = ""
     var uiCapture = true
+    var riskPatterns = ""
     var taskPrompt = AgentStore.defaultTaskPrompt
     var decidePrompt = AgentStore.defaultDecidePrompt
 
@@ -100,6 +101,7 @@ enum ProjectFiles {
             project.baselineSetupCommand = text("baseline_setup_command") ?? ""
             project.autoApproveCommands = lines("auto_approve_commands")
             project.uiCapture = json["ui_capture"] as? Bool ?? true
+            project.riskPatterns = lines("risk_patterns")
             project.taskPrompt = prompt(folder, "task_prompt.md") ?? AgentStore.defaultTaskPrompt
             project.decidePrompt = prompt(folder, "decide_prompt.md") ?? AgentStore.defaultDecidePrompt
             projects.append(project)
@@ -146,6 +148,7 @@ enum ProjectFiles {
             json["baseline_setup_command"] = project.baselineSetupCommand.trimmingCharacters(in: .whitespacesAndNewlines)
             json["auto_approve_commands"] = lines(project.autoApproveCommands)
             json["ui_capture"] = project.uiCapture
+            json["risk_patterns"] = lines(project.riskPatterns)
             json.removeValue(forKey: "id")
             let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             try (String(decoding: data, as: UTF8.self) + "\n").write(to: file, atomically: true, encoding: .utf8)
