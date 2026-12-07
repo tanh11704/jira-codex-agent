@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     socket_path: Path = Path("~/.local/share/jira-codex-agent/agent.sock")
     log_path: Path = Path("~/Library/Logs/jira-codex-agent/agent.log")
 
+    gh_command: str = "gh"  # GitHub CLI for draft pull requests a human asks for
     codex_command: str = "codex"
     codex_model: str | None = None
     # Reasoning effort advertised by the model (e.g. low, medium, high, xhigh, max, ultra); None uses the model default.

@@ -18,6 +18,9 @@ struct ProjectConfig: Identifiable, Equatable {
     var autoApproveCommands = ""
     var uiCapture = true
     var riskPatterns = ""
+    var mutationCommand = ""
+    var mutationThreshold = 0
+    var jiraIssueType = "Task"
     var taskPrompt = AgentStore.defaultTaskPrompt
     var decidePrompt = AgentStore.defaultDecidePrompt
 
@@ -102,6 +105,9 @@ enum ProjectFiles {
             project.autoApproveCommands = lines("auto_approve_commands")
             project.uiCapture = json["ui_capture"] as? Bool ?? true
             project.riskPatterns = lines("risk_patterns")
+            project.mutationCommand = text("mutation_command") ?? ""
+            project.mutationThreshold = json["mutation_threshold"] as? Int ?? 0
+            project.jiraIssueType = text("jira_issue_type") ?? "Task"
             project.taskPrompt = prompt(folder, "task_prompt.md") ?? AgentStore.defaultTaskPrompt
             project.decidePrompt = prompt(folder, "decide_prompt.md") ?? AgentStore.defaultDecidePrompt
             projects.append(project)
@@ -149,6 +155,10 @@ enum ProjectFiles {
             json["auto_approve_commands"] = lines(project.autoApproveCommands)
             json["ui_capture"] = project.uiCapture
             json["risk_patterns"] = lines(project.riskPatterns)
+            json["mutation_command"] = project.mutationCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+            json["mutation_threshold"] = min(max(project.mutationThreshold, 0), 100)
+            let issueType = project.jiraIssueType.trimmingCharacters(in: .whitespaces)
+            json["jira_issue_type"] = issueType.isEmpty ? "Task" : issueType
             json.removeValue(forKey: "id")
             let data = try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
             try (String(decoding: data, as: UTF8.self) + "\n").write(to: file, atomically: true, encoding: .utf8)

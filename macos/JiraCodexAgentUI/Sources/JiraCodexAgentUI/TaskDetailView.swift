@@ -45,6 +45,10 @@ struct TaskActionItems: View {
         if task.state == "review" || task.state == "needs_human" {
             Button("Finish review…") { store.pendingReview = task }
         }
+        if task.worktree != nil && ["review", "needs_human", "done"].contains(task.state) {
+            Button(task.prUrl == nil ? "Open draft PR…" : "Update draft PR…") { store.pendingDraftPR = task }
+                .help("Commits the changes, pushes the branch and opens a draft pull request with gh. Nothing is pushed without this.")
+        }
         if task.worktree != nil && ["review", "needs_human", "failed", "interrupted"].contains(task.state) {
             Button("Take over in Terminal") { Task { await store.takeOver(task) } }
                 .help("Opens Terminal in the worktree with the coding agent's own session resumed, so you continue where it stopped.")
@@ -221,6 +225,13 @@ struct TaskDetailView: View {
                 }
                 if let note = task.retryNote {
                     callout("Note for this attempt", note, symbol: "text.bubble", color: .blue)
+                }
+                if let link = task.prUrl, let url = URL(string: link) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.pull").foregroundStyle(AppTheme.accent)
+                        Link("Draft pull request", destination: url)
+                        Text(link).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
                 }
                 if let outcome = task.parsedReviewOutcome {
                     callout("Review: \(outcome.title)",

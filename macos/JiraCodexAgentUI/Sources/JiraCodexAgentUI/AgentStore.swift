@@ -181,6 +181,55 @@ final class AgentStore: ObservableObject {
         }
     }
 
+    // Draft pull requests and epic splits: both only on your explicit action
+
+    @Published var pendingDraftPR: AgentTask?
+    @Published var isShowingSplit = false
+    @Published var splits: [EpicSplit] = []
+
+    /// Commits the task's changes, pushes its branch and opens a draft PR with gh; returns the PR URL.
+    func openDraftPR(_ task: AgentTask, title: String) async throws -> String {
+        let response = try await client.request("draft_pr:" + task.issueKey, socketPath: expandedSocketPath,
+                                                as: DraftPRResponse.self, extra: ["title": title])
+        await refresh()
+        return response.url
+    }
+
+    func refreshSplits() async {
+        if let response = try? await client.request("splits", socketPath: expandedSocketPath, as: SplitsResponse.self) {
+            splits = response.splits
+        }
+    }
+
+    func requestSplit(epic: String, project: String?) async throws {
+        var extra: [String: String] = [:]
+        if let project { extra["project"] = project }
+        _ = try await client.request("split:" + epic, socketPath: expandedSocketPath, as: PauseResponse.self, extra: extra)
+        await refreshSplits()
+    }
+
+    func createSplit(epic: String, tickets: [SplitTicket], assignToMe: Bool) async throws -> SplitCreateResponse {
+        let data = try JSONEncoder().encode(tickets)
+        let response = try await client.request("split_create:" + epic, socketPath: expandedSocketPath,
+                                                as: SplitCreateResponse.self,
+                                                extra: ["tickets": String(decoding: data, as: UTF8.self),
+                                                        "assign_to_me": assignToMe ? "true" : "false"])
+        await refreshSplits()
+        return response
+    }
+
+    func deleteSplit(epic: String) async {
+        do {
+            _ = try await client.request("split_delete:" + epic, socketPath: expandedSocketPath, as: PauseResponse.self)
+        } catch { taskActionError = error.localizedDescription }
+        await refreshSplits()
+    }
+
+    func jiraIssueURL(key: String) -> URL? {
+        let base = jiraURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        return base.isEmpty ? nil : URL(string: base + "/browse/" + key)
+    }
+
     func jiraIssueURL(_ task: AgentTask) -> URL? {
         guard !task.isLocal else { return nil }
         let base = jiraURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))

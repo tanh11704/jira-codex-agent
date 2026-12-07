@@ -128,6 +128,33 @@ lines you changed per project and coding agent.
 - **Run without Jira…** (sidebar) or `jira-codex-agent run "prompt" --title … --project …` queues a `LOCAL-n` task that
   runs like an issue in a fresh worktree, e.g. to try a prompt or an agent. `delete LOCAL-n` removes it.
 
+### Mutation testing
+
+Set a project's **Mutation command** (Settings → Projects, or `mutation_command` in its `project.json`) to measure
+whether the tests notice when the changed code is broken on purpose. It runs after the local checks pass, outside the
+agent's sandbox, with `{files}` (space separated) or `{files_comma}` replaced by the changed source files (tests
+excluded), for example `npx stryker run --mutate {files_comma}` or `mutmut run --paths-to-mutate {files_comma}`. The
+score is read from the output (Stryker, mutmut, "Mutation score: N%"). Below `mutation_threshold` the agent gets one
+round to strengthen its tests; a score still below it raises the review risk to at least MEDIUM. Threshold 0 only
+reports the score.
+
+### Draft pull requests (on your click)
+
+Nothing is pushed by the agent. When a task is in review, **Open draft PR…** (or `jira-codex-agent draft-pr KEY
+--title "..."`) commits any uncommitted changes in its worktree (`Refs KEY` in the body), pushes the task branch to
+`origin` and runs `gh pr create --draft` against the project's base branch. The description carries the summary, the
+Jira link, review risk, acceptance evidence and checks. If the branch already has a PR it is only pushed. Needs the
+GitHub CLI logged in (`gh auth login`); set `JCA_GH_COMMAND` if `gh` is not on the usual paths.
+
+### Splitting an epic (you approve before Jira changes)
+
+**Split epic…** in the sidebar (or `jira-codex-agent split EPIC-KEY --project ID`) asks the planning agent to read the
+epic, its existing children and the project's repository, and propose small, ordered issues with acceptance criteria
+and dependencies. Edit titles, descriptions, criteria and dependencies, untick what you do not want, then **Create N
+issues in Jira**: each is created under the epic (issue type `jira_issue_type`, assigned to you if ticked) and gets a
+"is blocked by" link for each dependency, so the queue works through them in order. An interrupted creation can be
+retried without duplicating issues already created. `jira-codex-agent splits [EPIC]` lists proposals.
+
 ## launchd
 
 Stop any daemon started from the app, then install the launch agent so the daemon starts at

@@ -40,7 +40,9 @@ from jira_codex_agent.projects import Project, ProjectStore, project_settings
 from jira_codex_agent.storage.database import Database, TaskState
 from jira_codex_agent.verify.checks import (CheckResult, check_fix_prompt, checks_section, failure_feedback,
                                             failure_signature, killed_by_timeout, run_check, timed_out)
+from jira_codex_agent import epics
 from jira_codex_agent.verify import acceptance as acceptance_check
+from jira_codex_agent.verify import mutation as mutation_check
 from jira_codex_agent.verify import risk as risk_check
 from jira_codex_agent.verify.images import changed_image_references, is_declared
 from jira_codex_agent.verify.ui_capture import CaptureResult, capture as capture_ui, capture_section
@@ -647,6 +649,7 @@ class Orchestrator:
         timeout = self._setting('verify_timeout_seconds', 1800)
         criteria = self._json(self.database.get_task(key), 'acceptance')
         asked_evidence = False  # weak acceptance evidence goes back to the agent once
+        asked_mutation = False  # so does a mutation score below the project's threshold
         for attempt in range(rounds + 1):
             report = parse_report(result.final_message) if result.outcome == RunOutcome.SUCCEEDED else None
             if not report or not self._verifiable(report):
@@ -696,6 +699,22 @@ class Orchestrator:
                 if failing:
                     failures = [CheckResult(command=item.get('command') or str(item.get('id')), ok=False, exit_code=1,
                                             output=outputs.get(item.get('command', ''), '')) for item in failing]
+            if not failures and self.project and self.project.mutation_command.strip():
+                measured = await self._mutation(key, worktree, timeout)
+                if measured is not None:
+                    value, ok, files, output = measured
+                    threshold = self.project.mutation_threshold
+                    if not ok and not asked_mutation and attempt < rounds:
+                        asked_mutation = True
+                        self.database.update_task(key, TaskState.CODING, phase='fixing')
+                        self.database.append_event(key, 'lifecycle', f'{agent} adding tests for surviving mutants '
+                                                   f'(round {attempt + 1}/{rounds})')
+                        result = await fix(acceptance_check.fix_prompt(mutation_check.feedback(value, threshold, output),
+                                                                       self._contract()), result)
+                        continue
+                    report['mutation'] = {'score': value, 'threshold': threshold, 'ok': ok, 'files': files}
+                    report['report'] = ((report.get('report') or '').rstrip() + '\n\n'
+                                        + mutation_check.section(value, threshold, files, ok))
             if not failures:
                 if promoted:
                     self.database.append_event(key, 'lifecycle', 'Checks blocked in the sandbox passed here; report upgraded to COMPLETED')
@@ -840,6 +859,22 @@ class Orchestrator:
                 self.database.append_event(key, 'lifecycle', f'Base setup failed: {setup}\n{prepared.output}')
                 return None
         return path
+
+    async def _mutation(self, key: str, worktree: Path, timeout: int) -> tuple[float | None, bool, list[str], str] | None:
+        """Run the project's mutation command on the changed source files; None when there is nothing to mutate."""
+        files = mutation_check.source_files(risk_check.changed_files(worktree))
+        if not files:
+            return None
+        command = mutation_check.command(self.project.mutation_command.strip(), files)
+        self.database.append_event(key, 'lifecycle', f'Mutation testing {len(files)} changed file(s)')
+        result = await run_check(command, worktree, timeout, keep_output=True)
+        full = result.output
+        value = mutation_check.score(full)
+        threshold = self.project.mutation_threshold
+        ok = threshold == 0 or (value is not None and value >= threshold)
+        self.database.append_event(key, 'check', f"mutation → {f'{value:.1f}%' if value is not None else 'no score'}"
+                                   + (f' (threshold {threshold}%)' if threshold else '') + ('' if ok else '\n' + full[-3000:]))
+        return value, ok, files, full[-6000:]
 
     async def _acceptance_evidence(self, key: str, worktree: Path, claimed: list[dict],
                                    timeout: int) -> tuple[list[dict], dict[str, str]]:
@@ -1523,6 +1558,10 @@ class Orchestrator:
         if weak:
             extra.append(f"acceptance criteria without proof: {', '.join(str(item) for item in weak)}")
             raise_to = 'MEDIUM'
+        mutation = (report or {}).get('mutation') or {}
+        if mutation and not mutation.get('ok', True):
+            extra.append(f"mutation score {mutation.get('score')}% below {mutation.get('threshold')}%")
+            raise_to = raise_to or 'MEDIUM'
         risky = [answer['question'] for decision in decisions if decision.get('by') == 'agent'
                  for answer in decision.get('answers') or [] if answer.get('risk') == 'HIGH']
         if risky:
@@ -1611,6 +1650,159 @@ class Orchestrator:
                                    + (f' session {session}' if session else ''))
         return {'worktree': task['worktree'], 'agent': agent, 'session': session,
                 'command': shlex.join(argv) if argv else ''}
+
+    # Draft pull requests (on a human's request only)
+
+    @staticmethod
+    async def _exec(argv: list[str], cwd: Path, timeout: int = 300) -> tuple[int, str]:
+        """Run a program (not through a shell) with the usual tool folders on PATH; returns (exit code, output)."""
+        path = os.environ.get('PATH', '')
+        extra = [folder for folder in ('/opt/homebrew/bin', '/usr/local/bin') if folder not in path.split(':')]
+        env = {**os.environ, 'PATH': ':'.join([path, *extra]).strip(':'), 'GH_PROMPT_DISABLED': '1',
+               'GIT_TERMINAL_PROMPT': '0'}
+        try:
+            process = await asyncio.create_subprocess_exec(*argv, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
+                                                           stdout=asyncio.subprocess.PIPE,
+                                                           stderr=asyncio.subprocess.STDOUT)
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout)
+        except FileNotFoundError:
+            return 127, f'{argv[0]} not found'
+        except TimeoutError:
+            return 124, f"{' '.join(argv[:3])} timed out after {timeout}s"
+        return process.returncode or 0, stdout.decode(errors='replace').strip()
+
+    def _pr_body(self, key: str, task: dict) -> str:
+        report = json.loads(task['report']) if task.get('report') else {}
+        risk = json.loads(task['risk']) if task.get('risk') else None
+        parts = []
+        if not is_local(key) and (base := str(self._settings.jira_url or '').rstrip('/')):
+            parts.append(f'Jira: [{key}]({base}/browse/{key})')
+        if report.get('summary'):
+            parts.append(report['summary'])
+        if risk:
+            parts.append(f"**Review risk: {risk['level']}**" + ''.join(f'\n- {reason}' for reason in risk['reasons']))
+        if evidence := report.get('acceptance'):
+            parts.append('### Acceptance criteria\n' + '\n'.join(
+                f"- {item.get('id')} {item.get('criterion', '')}: {acceptance_check.LABELS.get(item.get('status'), item.get('status'))}"
+                for item in evidence))
+        if tests := report.get('tests'):
+            parts.append('### Checks\n' + '\n'.join(f"- `{item.get('command')}` → {item.get('result')}" for item in tests))
+        parts.append('_Implemented by an autonomous agent (jira-codex-agent); opened as a draft by a human for review._')
+        return '\n\n'.join(parts)
+
+    async def open_draft_pr(self, key: str, title: str | None = None) -> dict:
+        """Commit the task's changes, push its branch and open a draft pull request against the base branch."""
+        task = self.database.get_task(key)
+        if not task or task['state'] not in ('review', 'needs_human', 'done'):
+            raise ValueError('Only a finished task can become a pull request')
+        if self.current_key == key:
+            raise ValueError('The agent is still working on this task')
+        with self.in_project(key):
+            worktree = self._worktree(key)
+            if worktree is None:
+                raise ValueError('Task has no worktree')
+            base = self.settings.base_branch
+            gh = self._settings.gh_command
+            code, branch = await self._exec(['git', 'branch', '--show-current'], worktree)
+            if code or not branch or branch == base:
+                raise ValueError(f'Worktree is not on a task branch ({branch or "detached HEAD"})')
+            title = (title or '').strip() or f"{task['summary']} ({key})"
+            code, status = await self._exec(['git', 'status', '--porcelain'], worktree)
+            if status.strip():
+                await self._exec(['git', 'add', '-A'], worktree)
+                code, output = await self._exec(['git', 'commit', '-m', title, '-m', f'Refs {key}'], worktree)
+                if code:
+                    raise ValueError(f'git commit failed: {output[-800:]}')
+                self.database.append_event(key, 'lifecycle', f'Committed the changes on {branch}: {title}')
+            code, output = await self._exec(['git', 'push', '-u', 'origin', branch], worktree)
+            if code:
+                raise ValueError(f'git push failed: {output[-800:]}')
+            code, url = await self._exec([gh, 'pr', 'view', branch, '--json', 'url', '--jq', '.url'], worktree, 60)
+            if code or not url.startswith('http'):
+                code, output = await self._exec([gh, 'pr', 'create', '--draft', '--base', base, '--head', branch,
+                                                 '--title', title, '--body', self._pr_body(key, task)], worktree)
+                if code:
+                    raise ValueError(f'gh pr create failed: {output[-800:]}')
+                url = next((line for line in reversed(output.splitlines()) if line.startswith('http')), output)
+        self.database.update_task(key, TaskState(task['state']), pr_url=url)
+        self.database.append_event(key, 'lifecycle', f'Draft pull request: {url}')
+        return {'url': url, 'branch': branch}
+
+    # Epic splitting: the planner proposes, a human approves, then the issues are created in Jira
+
+    def request_split(self, epic_key: str, project: str | None = None) -> None:
+        epic_key = epic_key.strip().upper()
+        epics.project_key(epic_key)
+        current = self.database.get_split(epic_key)
+        if current and current['state'] in ('proposing', 'creating'):
+            raise ValueError(f'{epic_key} is already being {current["state"][:-3]}ed')
+        if not self._available('plan'):
+            raise ValueError(f"{CODER_NAMES[self._role('plan')['agent']]} is not enabled for planning")
+        if self.projects is not None:
+            enabled = [item for item in self.projects.list() if item.enabled]
+            chosen = next((item for item in enabled if item.id == project), None) if project else (enabled[0] if enabled else None)
+            if chosen is None:
+                raise ValueError(f"No enabled project '{project}'" if project else 'No enabled project')
+            project = chosen.id
+        self.database.save_split(epic_key, 'proposing', project=project, error=None, proposal=None, created=None)
+        job = asyncio.get_running_loop().create_task(self._split(epic_key, project))
+        self._background.add(job)
+        job.add_done_callback(self._background.discard)
+
+    async def _split(self, epic_key: str, project_id: str | None) -> None:
+        try:
+            project = self._project(project_id) if self.projects is not None else None
+            with self.in_project(project=project) if project else nullcontext():
+                epic = await self.jira.get_issue(epic_key)
+                children = await self.jira.search(f'parent = {epic_key} ORDER BY created ASC')
+                prompt = epics.split_prompt(epic_key, epic.summary, adf_to_text(epic.fields.description),
+                                            [f'{child.key}: {child.summary}' for child in children], self._language())
+                outcome = await self._ask('plan', epic_key, prompt, Path(self.settings.repository), epics.SPLIT_SCHEMA)
+            if not outcome.ok:
+                raise RuntimeError(outcome.error or 'the planner returned nothing')
+            tickets = [{**ticket, 'include': True} for ticket in outcome.data.get('tickets') or []]
+            self.database.save_split(epic_key, 'draft', summary=outcome.data.get('summary') or epic.summary,
+                                     proposal={'epic_summary': epic.summary, 'tickets': tickets,
+                                               'notes': outcome.data.get('notes') or []})
+            self.notify(f'{epic_key}: split proposed', f'{len(tickets)} issue(s) to review before creating them')
+        except Exception as exc:
+            log.exception('splitting %s failed', epic_key)
+            self.database.save_split(epic_key, 'failed', error=str(exc) or type(exc).__name__)
+
+    async def create_split(self, epic_key: str, tickets: list[dict], assign_to_me: bool = True) -> dict:
+        """Create the approved issues under the epic and link each to the issues it depends on.
+
+        Issues already created by an earlier, interrupted attempt are not created again."""
+        epic_key = epic_key.strip().upper()
+        split = self.database.get_split(epic_key)
+        if not split or split['state'] not in ('draft', 'failed', 'creating'):
+            raise ValueError('No approved proposal to create; propose the split first')
+        cleaned = epics.validate(tickets)
+        project = self._project(split['project']) if self.projects is not None and split.get('project') else None
+        issue_type = project.jira_issue_type if project else 'Task'
+        created: dict[str, str] = dict(split.get('created') or {})
+        proposal = {**(split.get('proposal') or {}), 'tickets': tickets}
+        self.database.save_split(epic_key, 'creating', proposal=proposal, error=None)
+        try:
+            assignee = await self.jira.myself() if assign_to_me else None
+            for ticket in cleaned:
+                if ticket['ref'] in created:
+                    continue
+                created[ticket['ref']] = await self.jira.create_issue(
+                    epics.project_key(epic_key), issue_type, ticket['summary'],
+                    epics.description_text(ticket, epic_key, created), parent=epic_key, assignee=assignee)
+                self.database.save_split(epic_key, 'creating', created=created)
+            linked = 0
+            for ticket in cleaned:
+                for dependency in ticket['depends_on']:
+                    await self.jira.add_blocked_by(created[ticket['ref']], created[dependency])
+                    linked += 1
+        except Exception as exc:
+            self.database.save_split(epic_key, 'failed', created=created, error=str(exc))
+            raise ValueError(f'Stopped after creating {len(created)} issue(s): {exc}') from exc
+        self.database.save_split(epic_key, 'created', created=created)
+        self.wake_event.set()
+        return {'created': created, 'links': linked}
 
     # Local tasks
 

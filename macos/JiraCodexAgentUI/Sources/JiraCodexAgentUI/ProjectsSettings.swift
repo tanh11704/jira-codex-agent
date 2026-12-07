@@ -151,6 +151,28 @@ private struct ProjectEditor: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
+                TextField("Mutation command (optional)", text: $project.mutationCommand,
+                          prompt: Text("e.g. npx stryker run --mutate {files_comma}"))
+                    .font(.system(.body, design: .monospaced))
+                Stepper(value: $project.mutationThreshold, in: 0...100, step: 5) {
+                    Text(project.mutationThreshold == 0 ? "Threshold: report only" : "Threshold: \(project.mutationThreshold)%")
+                }
+                .disabled(project.mutationCommand.trimmingCharacters(in: .whitespaces).isEmpty)
+            } header: {
+                Text("Mutation testing")
+            } footer: {
+                Text("Runs after the local checks pass, on the source files the task changed: {files} (space separated) or {files_comma}. The score is read from the output (Stryker, mutmut, PIT…). Below the threshold the agent gets one round to strengthen its tests, then the review is labelled at least MEDIUM risk.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                TextField("Issue type for split issues", text: $project.jiraIssueType, prompt: Text("Task"))
+            } header: {
+                Text("Epic splitting")
+            } footer: {
+                Text("Issues created when you approve an epic split (Split epic… in the task list) get this Jira issue type, the epic as parent, and Blocks links for their dependencies.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
                 TextEditor(text: $project.taskPrompt)
                     .font(.system(.body, design: .monospaced))
                     .frame(minHeight: 260)

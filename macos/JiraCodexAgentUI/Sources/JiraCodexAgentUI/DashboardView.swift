@@ -25,6 +25,12 @@ struct DashboardView: View {
         .sheet(item: $store.pendingReview) { task in
             ReviewVerdictSheet(task: task).environmentObject(store)
         }
+        .sheet(item: $store.pendingDraftPR) { task in
+            DraftPRSheet(task: task).environmentObject(store)
+        }
+        .sheet(isPresented: $store.isShowingSplit) {
+            EpicSplitSheet().environmentObject(store)
+        }
         .sheet(isPresented: $store.isShowingLocalTask) {
             LocalTaskSheet().environmentObject(store)
         }
@@ -99,6 +105,20 @@ struct DashboardView: View {
                     store.isShowingLocalTask = true
                 } label: {
                     Label("Run without Jira…", systemImage: "play.square")
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                .disabled(store.connection != .online)
+
+                Button {
+                    store.isShowingSplit = true
+                } label: {
+                    Label("Split epic…", systemImage: "square.split.2x2")
                         .font(.system(size: 12, weight: .medium))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 10)

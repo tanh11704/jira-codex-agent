@@ -303,6 +303,7 @@ struct AgentTask: Codable, Identifiable, Hashable {
     let project: String?
     let risk: String?
     let reviewOutcome: String?
+    let prUrl: String?
 
     private func decode<T: Decodable>(_ value: String?, as type: T.Type) -> T? {
         guard let value, let data = value.data(using: .utf8) else { return nil }
@@ -416,6 +417,7 @@ struct AgentTask: Codable, Identifiable, Hashable {
         case sessionId = "session_id"
         case error, description, priority, attempts, report, plan, review, phase, decisions, agents, project, risk
         case reviewOutcome = "review_outcome"
+        case prUrl = "pr_url"
         case claudeUsage = "claude_usage"
         case declinedApprovals = "declined_approvals"
         case allowedApprovals = "allowed_approvals"
@@ -447,6 +449,78 @@ struct TakeoverResponse: Decodable {
     let agent: String?
     let session: String?
     let command: String
+}
+
+struct DraftPRResponse: Decodable {
+    let url: String
+    let branch: String
+}
+
+/// One ticket of an epic split proposal; the human edits these before anything reaches Jira.
+struct SplitTicket: Codable, Identifiable, Hashable {
+    var ref: String
+    var summary: String
+    var description: String
+    var acceptance: [String]
+    var dependsOn: [String]
+    var area: String
+    var include: Bool
+
+    var id: String { ref }
+
+    enum CodingKeys: String, CodingKey {
+        case ref, summary, description, acceptance, area, include
+        case dependsOn = "depends_on"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        ref = try values.decode(String.self, forKey: .ref)
+        summary = try values.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        description = try values.decodeIfPresent(String.self, forKey: .description) ?? ""
+        acceptance = try values.decodeIfPresent([String].self, forKey: .acceptance) ?? []
+        dependsOn = try values.decodeIfPresent([String].self, forKey: .dependsOn) ?? []
+        area = try values.decodeIfPresent(String.self, forKey: .area) ?? ""
+        include = try values.decodeIfPresent(Bool.self, forKey: .include) ?? true
+    }
+}
+
+struct SplitProposal: Codable, Hashable {
+    let epicSummary: String?
+    let tickets: [SplitTicket]
+    let notes: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case tickets, notes
+        case epicSummary = "epic_summary"
+    }
+}
+
+/// An epic split: proposing → draft (waiting for you) → creating → created, or failed.
+struct EpicSplit: Decodable, Identifiable, Hashable {
+    let epicKey: String
+    let state: String
+    let project: String?
+    let summary: String?
+    let proposal: SplitProposal?
+    let created: [String: String]?
+    let error: String?
+
+    var id: String { epicKey }
+
+    enum CodingKeys: String, CodingKey {
+        case state, project, summary, proposal, created, error
+        case epicKey = "epic_key"
+    }
+}
+
+struct SplitsResponse: Decodable {
+    let splits: [EpicSplit]
+}
+
+struct SplitCreateResponse: Decodable {
+    let created: [String: String]
+    let links: Int
 }
 
 struct RunLocalResponse: Decodable {

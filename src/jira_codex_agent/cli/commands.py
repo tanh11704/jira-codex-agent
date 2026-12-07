@@ -187,6 +187,39 @@ def run(prompt: str = typer.Argument(..., help='What to do, as you would write a
     typer.echo(f'Queued {key}. Follow it with `jira-codex-agent tasks`; remove it with `delete {key}`.')
 
 
+@app.command('draft-pr')
+def draft_pr(issue_key: str, title: str = typer.Option('', '--title', '-t', help='PR title; default "<summary> (KEY)"')) -> None:
+    """Commit the task's changes, push its branch and open a draft pull request (needs gh, logged in)."""
+    info = _checked(f'draft_pr:{issue_key.upper()}', title=title or None)
+    typer.echo(f"Draft pull request for {info['branch']}: {info['url']}")
+
+
+@app.command()
+def split(epic_key: str, project: str = typer.Option('', '--project', '-p', help='Project whose repository to read')) -> None:
+    """Ask the planner to split an epic into issues. Nothing is created in Jira until you approve it in the app."""
+    _checked(f'split:{epic_key.upper()}', project=project or None)
+    typer.echo(f'Proposing a split of {epic_key.upper()}; review it in the app (Split epic…) or with `splits`.')
+
+
+@app.command()
+def splits(show: str = typer.Argument('', help='Epic key to print in full')) -> None:
+    """Epic split proposals and what was created from them."""
+    rows = _checked('splits')['splits']
+    for row in rows:
+        if show and row['epic_key'] != show.upper():
+            continue
+        created = row.get('created') or {}
+        typer.echo(f"{row['epic_key']:<12} {row['state']:<10} {row.get('project') or '-':<14} "
+                   f"{len(created)} created  {row.get('error') or ''}")
+        if show:
+            for ticket in (row.get('proposal') or {}).get('tickets') or []:
+                depends = ', '.join(ticket.get('depends_on') or [])
+                typer.echo(f"  {ticket.get('ref'):<4} {created.get(ticket.get('ref'), ''):<10} {ticket.get('summary')}"
+                           + (f'  (after {depends})' if depends else ''))
+    if not rows:
+        typer.echo('No split proposals. Start one with `jira-codex-agent split EPIC-KEY`.')
+
+
 @app.command('prune-history')
 def prune_history() -> None:
     """Apply the history retention window now."""

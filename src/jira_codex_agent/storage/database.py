@@ -52,6 +52,7 @@ MIGRATED_COLUMNS = {
     "recheck": "INTEGER NOT NULL DEFAULT 0",  # 1: the next resume only reruns checks and UI capture, no agent turn
     # Human verdict when the review is finished: {verdict: accepted|changed|rejected, reason, human_changes, at} (JSON)
     "review_outcome": "TEXT",
+    "pr_url": "TEXT",  # draft pull request opened from the task by a human's request
     "risk": "TEXT",  # how carefully to review: {level: LOW|MEDIUM|HIGH, reasons, files} (JSON)
     "agent_tree": "TEXT",  # git tree of the worktree when the agent handed off, to measure later human edits
     "acceptance": "TEXT",  # the planner's acceptance criteria [{id, criterion}] (JSON)
@@ -119,6 +120,17 @@ class Database:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS epic_splits (
+                    epic_key TEXT PRIMARY KEY,
+                    project TEXT,
+                    state TEXT NOT NULL,          -- proposing, draft, creating, created, failed
+                    summary TEXT,
+                    proposal TEXT,                -- {tickets: [...], notes: [...]} (JSON)
+                    created TEXT,                 -- {ref: issue key} of issues already created (JSON)
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS agent_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -182,7 +194,7 @@ class Database:
                    "report", "retry_note", "prompt", "blocked_reason", "plan", "review",
                    "claude_usage", "phase", "area", "claude_session_id", "backend_report", "decisions", "declined_approvals",
                    "allowed_approvals", "agents", "agent_sessions", "recheck", "auto_resumed", "review_outcome", "risk",
-                   "agent_tree", "acceptance", "description"}
+                   "agent_tree", "acceptance", "description", "pr_url"}
         invalid = set(fields) - allowed
         if invalid:
             raise ValueError(f"Unsupported fields: {sorted(invalid)}")
@@ -335,6 +347,39 @@ class Database:
                 changes = outcome.get('human_changes') or {}
                 entry['human_lines'] += changes.get('insertions', 0) + changes.get('deletions', 0)
             return sorted(stats.values(), key=lambda item: (item['project'], item['coder']))
+
+    def save_split(self, epic_key: str, state: str, **fields: object) -> None:
+        allowed = {'project', 'summary', 'proposal', 'created', 'error'}
+        if set(fields) - allowed:
+            raise ValueError(f'Unsupported fields: {sorted(set(fields) - allowed)}')
+        values = {key: json.dumps(value, ensure_ascii=False) if key in ('proposal', 'created') and value is not None
+                  else value for key, value in fields.items()}
+        now = _now()
+        with self.connect() as db:
+            db.execute("INSERT OR IGNORE INTO epic_splits(epic_key,state,created_at,updated_at) VALUES (?,?,?,?)",
+                       (epic_key, state, now, now))
+            values.update(state=state, updated_at=now)
+            assignments = ', '.join(f'{key} = ?' for key in values)  # keys are allow-listed
+            db.execute(f'UPDATE epic_splits SET {assignments} WHERE epic_key = ?', (*values.values(), epic_key))
+
+    def get_split(self, epic_key: str) -> dict | None:
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM epic_splits WHERE epic_key=?', (epic_key,)).fetchone()
+        if not row:
+            return None
+        split = dict(row)
+        for column in ('proposal', 'created'):
+            split[column] = json.loads(split[column]) if split[column] else None
+        return split
+
+    def list_splits(self) -> list[dict]:
+        with self.connect() as db:
+            keys = [row[0] for row in db.execute('SELECT epic_key FROM epic_splits ORDER BY updated_at DESC')]
+        return [self.get_split(key) for key in keys]
+
+    def delete_split(self, epic_key: str) -> None:
+        with self.connect() as db:
+            db.execute('DELETE FROM epic_splits WHERE epic_key=?', (epic_key,))
 
     def adopt_unassigned(self, project: str) -> int:
         """Give tasks from before projects existed to the project the old configuration became."""

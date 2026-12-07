@@ -49,6 +49,11 @@ class Project(BaseModel):
     ui_capture: bool = True
     # Extra path patterns (fnmatch, e.g. src/grading/*) that make a change HIGH risk for review.
     risk_patterns: list[str] = []
+    # Mutation testing on the changed source files after the checks pass, e.g.
+    # "npx stryker run --mutate {files_comma}" or "mutmut run --paths-to-mutate {files_comma}"; empty turns it off.
+    mutation_command: str = ''
+    mutation_threshold: int = Field(default=0, ge=0, le=100)  # below this score the agent is asked once to add tests
+    jira_issue_type: str = 'Task'  # type of the issues created when splitting an epic
     # Kept in their own Markdown files, not in project.json.
     task_prompt: str = Field(default='', exclude=True)
     decide_prompt: str = Field(default='', exclude=True)

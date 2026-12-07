@@ -82,8 +82,10 @@ def trim_output(text: str, limit: int = MAX_FEEDBACK_CHARS) -> str:
     return result
 
 
-async def run_check(command: str, cwd: Path, timeout: int) -> CheckResult:
-    """Run one shell command in the worktree through a login shell, so PATH matches the user's terminal."""
+async def run_check(command: str, cwd: Path, timeout: int, *, keep_output: bool = False) -> CheckResult:
+    """Run one shell command in the worktree through a login shell, so PATH matches the user's terminal.
+
+    keep_output keeps the log tail of a passing run too (e.g. to read a mutation score from it)."""
     started = time.monotonic()
     shell = os.environ.get('SHELL') or '/bin/zsh'
     process = await asyncio.create_subprocess_exec(
@@ -117,6 +119,11 @@ async def run_check(command: str, cwd: Path, timeout: int) -> CheckResult:
     output = b''.join(chunks)
     ok = process.returncode == 0
     text = '' if ok else output.decode(errors='replace')
+    if keep_output:
+        tail = ANSI.sub('', output.decode(errors='replace'))[-MAX_FEEDBACK_CHARS * 2:]
+        return CheckResult(command=command, ok=ok, exit_code=process.returncode,
+                           seconds=round(time.monotonic() - started, 1), output=tail,
+                           signature=failure_signature(text, cwd) if text else [])
     return CheckResult(command=command, ok=ok, exit_code=process.returncode, seconds=round(time.monotonic() - started, 1),
                        output=trim_output(text) if text else '', signature=failure_signature(text, cwd) if text else [])
 

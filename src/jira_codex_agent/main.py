@@ -175,6 +175,36 @@ class ControlServer:
                                                                  request.get('project'))}
             elif command == 'stats':
                 response = {'stats': self.database.review_stats()}
+            elif command.startswith('draft_pr:'):
+                # Only on a human's click: commit, push the task branch and open a draft pull request. {"title"?}
+                if not self.orchestrator:
+                    raise ValueError('Agent is not running')
+                response = await self.orchestrator.open_draft_pr(command.split(':', 1)[1], request.get('title'))
+            elif command == 'splits':
+                response = {'splits': self.database.list_splits()}
+            elif command.startswith('split:'):
+                # The planner proposes issues for an epic; nothing is written to Jira yet. {"project"?}
+                if not self.orchestrator:
+                    raise ValueError('Agent is not running')
+                self.orchestrator.request_split(command.split(':', 1)[1], request.get('project'))
+                response = {'accepted': True}
+            elif command.startswith('split_create:'):
+                # The human approved the (edited) proposal: {"tickets": JSON list, "assign_to_me": "true"|"false"}
+                if not self.orchestrator:
+                    raise ValueError('Agent is not running')
+                tickets = request.get('tickets')
+                tickets = json.loads(tickets) if isinstance(tickets, str) else tickets
+                if not isinstance(tickets, list):
+                    raise ValueError('tickets must be a list')
+                assign = str(request.get('assign_to_me', 'true')).lower() not in ('false', '0', 'no')
+                response = await self.orchestrator.create_split(command.split(':', 1)[1], tickets, assign)
+            elif command.startswith('split_delete:'):
+                epic_key = command.split(':', 1)[1].strip().upper()
+                split = self.database.get_split(epic_key)
+                if split and split['state'] in ('proposing', 'creating'):
+                    raise ValueError(f'{epic_key} is still {split["state"]}')
+                self.database.delete_split(epic_key)
+                response = {'deleted': True}
             elif command == "review":
                 response = {"tasks": self.database.list_tasks(TaskState.REVIEW)}
             elif command.startswith(('review_done:', 'delete_worktree:')):
