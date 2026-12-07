@@ -62,7 +62,7 @@ DECIDE_SCHEMA = {
     "additionalProperties": False,
     "required": ["summary", "decisions"],
     "properties": {
-        "summary": {"type": "string", "description": "One or two sentences in Vietnamese on the overall direction chosen"},
+        "summary": {"type": "string", "description": "One or two sentences in the report language on the overall direction chosen"},
         "decisions": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["id", "question", "answer", "rationale", "assumptions", "acceptance", "confidence", "risk",
@@ -71,13 +71,13 @@ DECIDE_SCHEMA = {
                 "id": {"type": "string", "description": "The id of the question answered, exactly as given"},
                 "question": {"type": "string", "description": "The question, copied as given"},
                 "answer": {"type": "string",
-                           "description": "The decision in Vietnamese, concrete enough to implement without asking again"},
-                "rationale": {"type": "string", "description": "Why, in Vietnamese, citing what you found"},
+                           "description": "The decision in the report language, concrete enough to implement without asking again"},
+                "rationale": {"type": "string", "description": "Why, in the report language, citing what you found"},
                 "assumptions": {"type": "array", "items": {"type": "string"},
-                                "description": "Assumptions made where evidence was incomplete, in Vietnamese; empty when none"},
+                                "description": "Assumptions made where evidence was incomplete, in the report language; empty when none"},
                 "acceptance": {"type": "array", "items": {"type": "string"},
                                "description": "1-3 observable, testable outcomes that prove the decision is implemented, "
-                                              "in Vietnamese"},
+                                              "in the report language"},
                 "confidence": {"type": "string", "enum": list(CONFIDENCES),
                                "description": "high: specs or code settle it; medium: inferred from existing patterns; "
                                               "low: a judgement call"},
@@ -215,7 +215,8 @@ Fix every valid blocker and major finding; apply minor ones when cheap and safe.
 """
 
 
-def decide_prompt(task: str, plan: str | None, questions: list[dict], instructions: str) -> str:
+def decide_prompt(task: str, plan: str | None, questions: list[dict], instructions: str,
+                  language: str = 'Vietnamese') -> str:
     """The product owner's instructions (configurable) followed by what it must decide (fixed)."""
     plan_text = f"\nThe implementation plan:\n{plan}\n" if plan else ''
     asked = '\n\n'.join(
@@ -231,6 +232,8 @@ Do not modify any file. Decide every question below; answer each one exactly onc
 {plan_text}
 QUESTIONS TO DECIDE
 {asked}
+
+Report language: write every human-facing field in {language}.
 """
 
 

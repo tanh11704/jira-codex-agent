@@ -30,13 +30,13 @@ def test_swift_and_daemon_share_same_default_text():
 
 
 def test_default_requires_repository_rules_and_safe_handoff():
-    for requirement in ('RULES.md', 'CONTRIBUTING.md', 'feature/TM-142', 'codex/tm-142',
-                        'BLOCKED_BRANCH', 'make check', 'UNCOMMITTED', 'Conventional Commit'):
+    for requirement in ('AGENTS.md', 'CONTRIBUTING.md', 'codex/<key>', 'base branch',
+                        'BLOCKED_BRANCH', 'UNCOMMITTED', 'Conventional Commit'):
         assert requirement in DEFAULT_TASK_INSTRUCTIONS
 
 
 def test_default_requires_ui_layout_states_and_screenshots():
-    for requirement in ('min-w-0', 'hover', 'focus-visible', 'pending state', '.ui-evidence/', 'screenshots'):
+    for requirement in ('min-width: 0', 'hover', 'focus-visible', 'pending state', '.ui-evidence/', 'screenshots'):
         assert requirement in DEFAULT_TASK_INSTRUCTIONS
 
 
@@ -54,9 +54,10 @@ def test_custom_prompt_with_ui_rules_is_not_duplicated():
     assert settings.task_instructions == DEFAULT_TASK_INSTRUCTIONS
 
 
-def test_swift_saves_default_prompt_as_empty():
-    source = Path('macos/JiraCodexAgentUI/Sources/JiraCodexAgentUI/AgentStore.swift').read_text()
-    assert 'taskPrompt == AgentStore.defaultTaskPrompt ? ""' in source
+def test_swift_saves_default_prompt_as_no_file():
+    source = Path('macos/JiraCodexAgentUI/Sources/JiraCodexAgentUI/Projects.swift').read_text()
+    assert 'writePrompt(project.taskPrompt, default: AgentStore.defaultTaskPrompt' in source
+    assert 'trimmed == fallback.trimmingCharacters' in source
 
 
 def test_default_asks_for_lively_ui_with_verified_or_generated_images():
@@ -72,3 +73,8 @@ def test_custom_prompt_missing_visual_rules_gets_them_appended():
     custom = 'My rules.\n\n' + UI_QUALITY_SECTION
     settings = Settings.model_construct(codex_prompt_base64=base64.b64encode(custom.encode()).decode())
     assert settings.task_instructions == custom + '\n\n' + VISUAL_DESIGN_SECTION
+
+
+def test_default_prompt_names_no_specific_project():
+    for word in ('TeachMate', 'ExamTwin', 'develop', 'pnpm', 'Spring', 'Flyway', 'Vietnamese', 'teacher'):
+        assert word not in DEFAULT_TASK_INSTRUCTIONS

@@ -7,7 +7,7 @@ Defaults: least privilege, server-side enforcement, tenant isolation, an audit t
 
 For each question pick exactly one answer. When options are listed, choose one unless all contradict higher-priority evidence; then define a concrete alternative and say why. Resolve dependent questions in order and keep the answers consistent with each other.
 
-Write every field in Vietnamese:
+Write every field in the report language named at the end:
 - answer: the decision (quote the chosen option), then only the specifics that change the implementation, as short bullets: allowed and denied roles and ownership scope, defaults and valid values, validation and error behaviour, state transitions, edge cases (empty, duplicate, boundary, concurrent), data and history handling, audit. No vague phrases such as "xử lý phù hợp" or "nếu cần".
 - rationale: the evidence and reasoning in 2-4 sentences, saying whether it is a confirmed requirement, existing behaviour or an inference.
 - assumptions: what you assumed where evidence was missing; empty when none.

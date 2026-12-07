@@ -162,7 +162,7 @@ class CodexRunner:
                 await send({'id': message['id'], 'result': answer('accept')})
                 emit({'type': 'approval.preapproved', 'message': 'Allowed earlier by a human: ' + (details['command'] or method)})
                 return
-            if method == 'item/commandExecution/requestApproval' and auto_approved(details['command'], self.auto_approve):
+            if method == 'item/commandExecution/requestApproval' and auto_approved(details['command'], self.auto_approve() if callable(self.auto_approve) else self.auto_approve):
                 await send({'id': message['id'], 'result': answer('accept')})
                 emit({'type': 'approval.auto', 'message': 'Allowed by the command allowlist: ' + command_text(details['command'])})
                 return

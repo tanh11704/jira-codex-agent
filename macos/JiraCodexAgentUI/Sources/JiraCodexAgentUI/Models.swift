@@ -234,6 +234,7 @@ struct AgentTask: Codable, Identifiable, Hashable {
     let declinedApprovals: String?
     let allowedApprovals: String?
     let agents: String?
+    let project: String?
 
     private func decode<T: Decodable>(_ value: String?, as type: T.Type) -> T? {
         guard let value, let data = value.data(using: .utf8) else { return nil }
@@ -341,7 +342,7 @@ struct AgentTask: Codable, Identifiable, Hashable {
         case issueKey = "issue_key"
         case summary, state, worktree
         case sessionId = "session_id"
-        case error, description, priority, attempts, report, plan, review, phase, decisions, agents
+        case error, description, priority, attempts, report, plan, review, phase, decisions, agents, project
         case claudeUsage = "claude_usage"
         case declinedApprovals = "declined_approvals"
         case allowedApprovals = "allowed_approvals"

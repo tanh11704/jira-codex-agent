@@ -22,7 +22,7 @@ Jira queue → Git worktree → Codex app-server → local review queue → quot
 ## Requirements
 
 - macOS, Python 3.12+, Git, and an authenticated Codex CLI
-- a clean local clone of the repository the agent should modify
+- a clean local clone of each repository the agent should modify
 - Jira Cloud email and API token
 
 ## Install
@@ -33,7 +33,7 @@ python3.12 -m venv .venv
 cp .env.example .env
 ```
 
-Edit `.env`, then validate the foreground process first:
+Edit `.env` (Jira site and agents), add at least one project (next section), then validate the foreground process first:
 
 ```bash
 .venv/bin/jira-codex-agent start --foreground
@@ -48,6 +48,40 @@ In another terminal:
 .venv/bin/jira-codex-agent pause
 .venv/bin/jira-codex-agent resume
 ```
+
+## Projects
+
+One daemon serves several repositories. A **project** is one Jira query plus the local clone it is worked in, with its
+own base branch, coder prompt, product-owner prompt, local checks, auto-approved commands, UI-capture switch and report
+language. The Jira site, agents, models, quotas and timeouts stay global (`.env` / Settings).
+
+```bash
+.venv/bin/jira-codex-agent projects add ~/code/shop --jql "project = SHOP AND assignee = currentUser() AND statusCategory = 'To Do'" \
+    --base main --language English --check "npm ci" --check "npm test" --prompt shop-rules.md
+.venv/bin/jira-codex-agent projects list
+.venv/bin/jira-codex-agent projects enable shop --off
+.venv/bin/jira-codex-agent projects remove shop      # tasks, worktrees and branches are kept
+```
+
+Or use **Settings → Projects** in the app. Each project is a folder you can also edit by hand:
+
+```text
+~/.config/jira-codex-agent/projects/<id>/
+  project.json      jira_jql, repository, base_branch, language, verify_commands, baseline_setup_command,
+                    auto_approve_commands, ui_capture, enabled, order, worktree_root (optional)
+  task_prompt.md    the coder's rules for this repository (missing = the generic default)
+  decide_prompt.md  the product owner's rules (missing = the generic default)
+```
+
+- The daemon rereads the folder every cycle, so project changes need no restart.
+- Every task remembers its project; its worktree goes to `<JCA_WORKTREE_ROOT>/<id>/<key>` unless `worktree_root` is set.
+- Projects take turns: the next task comes from the project that started one longest ago. An issue two queries match
+  belongs to the first project in the list. A broken query is logged and skipped without touching that project's queue.
+- The default task prompt is generic: it tells agents to follow the repository's own AGENTS.md, CLAUDE.md, RULES.md,
+  CONTRIBUTING.md and README. Put repository-specific architecture, branch naming and commands in `task_prompt.md`.
+- **Upgrading:** a configuration from before projects (`JCA_REPOSITORY`, `JCA_JIRA_JQL`, the prompt and check settings)
+  becomes the first project when the daemon or the app starts. It keeps its prompt (or the old built-in one, which was
+  written for that repository) and its worktree folder, and existing tasks are assigned to it.
 
 ## launchd
 
@@ -153,8 +187,8 @@ fullstack → backend agent implements the server side → review / fixes → fr
 
 ## Local checks (save agent tokens)
 
-Full builds and test suites flood an agent's context with logs. Set the commands in **Settings → Prompt → Local checks**
-(one per line, stored as `JCA_VERIFY_COMMANDS_BASE64`) and the daemon runs them itself in the worktree after Codex or
+Full builds and test suites flood an agent's context with logs. Set the commands per project (**Settings → Projects →
+Local checks**, or `verify_commands` in `project.json`) and the daemon runs them itself in the worktree after Codex or
 Claude reports COMPLETED:
 
 - Agents are told not to run full builds/suites, only narrow checks (one test file, one type-check) while coding.
@@ -195,7 +229,7 @@ renders each item in headless Google Chrome at 360 and 1280 px, plus the declare
 - `playwright-core` is installed once into `<data dir>/ui-capture` with npm; no browser download (it uses Chrome).
 - If the capture cannot run, it is recorded as BLOCKED and the task continues; the human checks the UI.
 
-Turn it off with `JCA_UI_CAPTURE=false` (**Settings → Prompt → UI screenshots**).
+Turn it off per project with `"ui_capture": false` (**Settings → Projects**), e.g. for repositories without a web UI.
 
 ### Codex sandbox network
 
@@ -225,7 +259,8 @@ macos/JiraCodexAgentUI/build-app.sh
 open 'macos/JiraCodexAgentUI/dist/Jira Codex Agent.app'
 ```
 
-Use **Accounts & Settings** in the app to configure Jira URL, email, API token, JQL, repository, and Codex CLI. The Jira token is written to `~/.config/jira-codex-agent/config.env` with file mode `0600`; environment variables still take precedence. The Codex sign-in button starts the official browser-based `codex login` flow and credentials remain managed by Codex itself.
+Use **Accounts & Settings** in the app to configure the Jira URL, email, API token, projects and Codex CLI. When more than
+one project exists, the dashboard can filter tasks by project and labels each task with its project. The Jira token is written to `~/.config/jira-codex-agent/config.env` with file mode `0600`; environment variables still take precedence. The Codex sign-in button starts the official browser-based `codex login` flow and credentials remain managed by Codex itself.
 
 The app expects the default socket at `~/.local/share/jira-codex-agent/agent.sock`. If `JCA_SOCKET_PATH` is customized, enter the same path under Advanced. Restart the daemon after saving configuration. The **Start daemon** button uses the `com.jira-codex-agent` launchd service, so install the launch agent first if you want that button to work.
 
@@ -250,7 +285,7 @@ the [official app-server protocol](https://learn.chatgpt.com/docs/app-server).
 
 ## Safety and behavior
 
-- Every Jira issue gets branch `codex/<issue-key>` and its own worktree.
+- Every Jira issue gets branch `codex/<issue-key>` and its own worktree in its project's repository.
 - Codex sessions reporting `COMPLETED` become `review`; other reports become `needs_human`; failures retry and are finally retained as `failed` with diagnostics.
 - Quota lookup failure is non-fatal. The quota protocol is versioned with the locally installed Codex CLI, so the agent reports it as unavailable and continues conservatively.
 - Set `JCA_DRY_RUN=true` to inspect queue discovery without creating worktrees or invoking Codex.

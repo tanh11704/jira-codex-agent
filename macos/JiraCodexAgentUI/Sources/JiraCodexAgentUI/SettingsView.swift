@@ -2,11 +2,11 @@ import SwiftUI
 
 private enum SettingsTab: String, CaseIterable, Identifiable {
     case jira = "Jira"
+    case projects = "Projects"
     case agents = "Agents"
     case codex = "Codex"
     case claude = "Claude"
     case automation = "Automation"
-    case prompt = "Prompt"
     case advanced = "Advanced"
 
     var id: String { rawValue }
@@ -46,11 +46,11 @@ struct SettingsView: View {
             Divider()
             switch selectedTab {
             case .jira: jiraTab
+            case .projects: ProjectsSettings()
             case .agents: agentsTab
             case .codex: codexTab
             case .claude: claudeTab
             case .automation: automationTab
-            case .prompt: promptTab
             case .advanced: advancedTab
             }
             Divider()
@@ -63,19 +63,15 @@ struct SettingsView: View {
 
     private var jiraTab: some View {
         Form {
-            Section("Jira Cloud") {
+            Section {
                 TextField("Jira URL", text: $store.jiraURL, prompt: Text("https://company.atlassian.net"))
                 TextField("Email", text: $store.jiraEmail)
                 SecureField("API token", text: $store.jiraToken)
-                TextField("JQL", text: $store.jiraJQL, axis: .vertical)
-                    .lineLimit(2...4)
-            }
-            Section("Repository") {
-                HStack {
-                    TextField("Repository path", text: $store.repositoryPath)
-                    Button("Choose…") { store.chooseRepository() }
-                }
-                TextField("Base branch", text: $store.baseBranch)
+            } header: {
+                Text("Jira Cloud")
+            } footer: {
+                Text("One Jira site for every project. Each project's query and repository are under Projects.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -297,7 +293,7 @@ struct SettingsView: View {
                         value: $store.claudeReviewRounds, in: 0...5)
                     .disabled(!store.claudeReview)
             }
-            roleSection(.decide, footer: "Instead of waiting for you, answers the plan's open questions before coding and the questions the coder asks, using the specs and the existing code; the coder then continues in the same session. Every decision, with its reason, confidence, risk and sources, is listed at the end of the report for you to check. Its instructions are under Prompt → Product owner prompt.") {
+            roleSection(.decide, footer: "Instead of waiting for you, answers the plan's open questions before coding and the questions the coder asks, using the specs and the existing code; the coder then continues in the same session. Every decision, with its reason, confidence, risk and sources, is listed at the end of the report for you to check. Its instructions are per project, under Projects → Product owner prompt.") {
                 Toggle("Decide open questions as product owner", isOn: $store.claudeDecide)
                 Stepper(store.claudeDecideRounds == 0 ? "Rounds after the coder asks: none (plan only)"
                         : "Rounds after the coder asks: \(store.claudeDecideRounds)",
@@ -438,94 +434,21 @@ struct SettingsView: View {
                 Text("Failed or timed-out runs retry with back-off and the queue moves on. Issues blocked in Jira wait until their blocker is done. Codex reports that are not COMPLETED go to Needs you. Closing the lid on battery still sleeps the Mac.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section {
+                Stepper(store.verifyFixRounds == 0 ? "Fix rounds after a failed check: none (report only)"
+                        : "Fix rounds after a failed check: \(store.verifyFixRounds)",
+                        value: $store.verifyFixRounds, in: 0...5)
+                Toggle("Compare failing checks with the base commit", isOn: $store.baselineChecks)
+            } header: {
+                Text("Local checks")
+            } footer: {
+                Text("Each project lists its own check commands. A failure goes back to the agent as trimmed output for this many rounds. With the comparison on, a failing check is rerun once on the base commit; errors already there are marked PRE-EXISTING and do not block the task.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Pause when remaining quota reaches") {
                 Stepper("5 hours: \(store.quotaFiveHourThreshold)%", value: $store.quotaFiveHourThreshold, in: 0...100)
                 Stepper("7 days: \(store.quotaWeeklyThreshold)%", value: $store.quotaWeeklyThreshold, in: 0...100)
                 Text("Either limit pauses new tasks.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var promptTab: some View {
-        Form {
-            Section {
-                TextEditor(text: $store.taskPrompt)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 320)
-                    .accessibilityLabel("Task prompt instructions")
-            } header: {
-                HStack {
-                    Text("Task prompt")
-                    Spacer()
-                    Button("Restore default") { store.taskPrompt = AgentStore.defaultTaskPrompt }
-                        .buttonStyle(.borderless)
-                        .disabled(store.taskPrompt == AgentStore.defaultTaskPrompt)
-                }
-            } footer: {
-                Text("Applied to every task; the Jira key, title and description are added automatically. Applies to new and resumed tasks, not a task already running. An empty prompt uses the default.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section {
-                TextEditor(text: $store.decidePrompt)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 180)
-                    .accessibilityLabel("Product owner prompt")
-            } header: {
-                HStack {
-                    Text("Product owner prompt")
-                    Spacer()
-                    Button("Restore default") { store.decidePrompt = AgentStore.defaultDecidePrompt }
-                        .buttonStyle(.borderless)
-                        .disabled(store.decidePrompt == AgentStore.defaultDecidePrompt)
-                }
-            } footer: {
-                Text("How the decision agent (Agents → Decisions) decides: its role, which evidence it trusts and what it prefers when judging. The issue, plan and questions are added automatically, as is the rule to answer every question by id. Applies after the daemon restarts. An empty prompt uses the default.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .disabled(!store.claudeDecide)
-            Section {
-                TextEditor(text: $store.verifyCommands)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 90)
-                    .accessibilityLabel("Local check commands, one per line")
-                Stepper(store.verifyFixRounds == 0 ? "Fix rounds: none (report only)" : "Fix rounds: \(store.verifyFixRounds)",
-                        value: $store.verifyFixRounds, in: 0...5)
-            } header: {
-                Text("Local checks")
-            } footer: {
-                Text("One shell command per line (e.g. pnpm install --frozen-lockfile, pnpm build, pnpm test), run in order in the task worktree after the coding agent reports COMPLETED. They run outside the agent sandbox, so Docker and Testcontainers work; a report that is incomplete only because the sandbox blocked checks is verified here and upgraded to COMPLETED when they pass. Agents are told not to run full builds themselves; on failure only the trimmed error output goes back to them. Lines starting with # are ignored. Leave empty to let agents run checks themselves.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section {
-                Toggle("Compare failing checks with the base commit", isOn: $store.baselineChecks)
-                TextField("Base worktree setup (optional), e.g. pnpm install --frozen-lockfile", text: $store.baselineSetupCommand)
-                    .font(.system(.body, design: .monospaced))
-                    .disabled(!store.baselineChecks)
-            } header: {
-                Text("Pre-existing failures")
-            } footer: {
-                Text("When a check fails, it is rerun once on the base commit in a shared worktree (cached per commit). If the base fails with the same errors, the check is marked PRE-EXISTING and does not block the task; any new error still goes back to the agent.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section {
-                Toggle("Capture changed UI screens here", isOn: $store.uiCapture)
-            } header: {
-                Text("UI screenshots")
-            } footer: {
-                Text("Agents only declare the changed screens with their API mocks. After the checks pass, the daemon renders them from the built portal in headless Chrome at 360 and 1280 px, sends overflow, overlapping controls and page errors back to the agent, and gives the screenshots to the reviewer. Agents never start servers or look at screenshots themselves.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section {
-                TextEditor(text: $store.autoApproveCommands)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 70)
-                    .accessibilityLabel("Commands approved automatically, one pattern per line")
-            } header: {
-                Text("Approve commands automatically")
-            } footer: {
-                Text("One pattern per line, * matches anything (e.g. ./mvnw *, make check, pnpm test*). When Codex asks to run a matching command outside its sandbox, it is approved without waiting for you. A leading cd <dir> && is allowed; commands with ;, |, redirects, & or $( ) never match. Lines starting with # are ignored.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

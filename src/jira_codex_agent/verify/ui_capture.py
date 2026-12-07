@@ -29,8 +29,8 @@ CAPTURE_SCHEMA = {
         "type": "object", "additionalProperties": False,
         "required": ["name", "dist", "path", "local_storage", "mocks", "focus"],
         "properties": {
-            "name": {"type": "string", "description": "kebab-case file name, e.g. teacher-curriculum-empty"},
-            "dist": {"type": "string", "description": "Worktree-relative built portal directory, e.g. apps/teacher-web/dist"},
+            "name": {"type": "string", "description": "kebab-case file name, e.g. orders-list-empty"},
+            "dist": {"type": "string", "description": "Worktree-relative built portal directory, e.g. apps/web/dist or dist"},
             "path": {"type": "string", "description": "Route to open, e.g. /curriculum?tab=subjects"},
             "local_storage": {"type": "array", "items": {
                 "type": "object", "additionalProperties": False, "required": ["key", "value"],
@@ -60,7 +60,7 @@ class CaptureResult(BaseModel):
 def capture_section() -> str:
     return f"""
 UI SCREENSHOTS (taken by the automation, not by you)
-This replaces any instruction above to run the app, open a browser or capture and inspect screenshots yourself: do none of that. For every screen and state you change, add an item to "ui_captures" in your report instead: the built portal directory, the route, localStorage entries and the API mocks the screen needs (session/refresh included), so it renders with realistic Vietnamese data. Make sure the portal builds (its build is part of the local checks). After the checks pass, the automation renders each item at {' and '.join(f'{w}px' for w in WIDTHS)} plus the "focus" selector focused, fails on horizontal overflow, overlapping controls and page errors, and sends any problem back to you. Leave "screenshots" empty; the automation fills it for the reviewer.
+This replaces any instruction above to run the app, open a browser or capture and inspect screenshots yourself: do none of that. For every screen and state you change, add an item to "ui_captures" in your report instead: the built portal directory, the route, localStorage entries and the API mocks the screen needs (session/refresh included), so it renders with realistic data in the report language. Make sure the portal builds (its build is part of the local checks). After the checks pass, the automation renders each item at {' and '.join(f'{w}px' for w in WIDTHS)} plus the "focus" selector focused, fails on horizontal overflow, overlapping controls and page errors, and sends any problem back to you. Leave "screenshots" empty; the automation fills it for the reviewer.
 """
 
 

@@ -49,18 +49,19 @@ REPORT_SCHEMA = {
                                       "description": "English image-generation prompt when source is generate, else empty"}}}},
         "ui_captures": CAPTURE_SCHEMA,
         "branch": {"type": "string"},
-        "report": {"type": "string", "description": "The full human handoff report in Vietnamese"},
+        "report": {"type": "string", "description": "The full human handoff report in the report language"},
     },
 }
 
 
-def output_contract(approval_timeout: int) -> str:
+def output_contract(approval_timeout: int, language: str = "Vietnamese") -> str:
     wait = (f"Approval requests not answered within {max(1, approval_timeout // 60)} minutes are declined automatically. "
             if approval_timeout else "")
     return f"""UNATTENDED MODE AND OUTPUT CONTRACT (enforced by the automation)
 No human is watching this run. {wait}Prefer actions that work inside the workspace sandbox. If an essential action is declined or unavailable, do not loop or retry it; stop and report, naming the declined request in "blockers". A human can allow it and resume this session.
-Your final message must be JSON matching the provided output schema. Put the complete human report (in Vietnamese, following the FINAL REPORT format) in "report".
-When a product, security or scope decision is missing, ask it in "questions": one decision per item, written in Vietnamese, with the context you found and the concrete options you would accept. A human answers them later and you resume this same session and worktree, so leave the work in a resumable state.
+Your final message must be JSON matching the provided output schema. Put the complete human report (in {language}, following the FINAL REPORT format) in "report".
+When a product, security or scope decision is missing, ask it in "questions": one decision per item, written in {language}, with the context you found and the concrete options you would accept. A human answers them later and you resume this same session and worktree, so leave the work in a resumable state.
+Write "summary", "blockers", "questions" and the report in {language}.
 "blockers" lists only what a human or another issue must provide. Never put there: checks your sandbox could not run (mark them BLOCKED in "tests"; the automation reruns its local checks outside the sandbox), screenshots of UI you did not change in this run, or test flakiness outside your change. When an acceptance criterion needs a module or service that does not exist yet and no Jira link names the issue that builds it, do not stop at PARTIAL: ask in "questions" whether to deliver it now behind an interface or stub, or to defer that criterion to a follow-up issue. When a linked unfinished issue provides it, use BLOCKED_DEPENDENCY.
 "status" is COMPLETED only when the implementation and relevant executable checks are complete. Use BLOCKED_DEPENDENCY when the work needs another unfinished issue, BLOCKED_BRANCH for branch/worktree problems, NEEDS_HUMAN_REVIEW for missing product/security decisions, otherwise PARTIAL. Any status other than COMPLETED sends the task to the human queue and the automation moves on to the next issue."""
 

@@ -179,6 +179,15 @@ struct DashboardView: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 8) {
+                if store.projects.count > 1 {
+                    Picker("Project", selection: $store.projectFilter) {
+                        Text("All projects").tag(String?.none)
+                        ForEach(store.projects) { project in
+                            Text(project.title).tag(String?.some(project.id))
+                        }
+                    }
+                    .frame(maxWidth: 220)
+                }
                 Button {
                     isShowingLogs.toggle()
                     if !isShowingLogs { isLogsExpanded = false }
@@ -256,7 +265,7 @@ struct DashboardView: View {
     }
 
     private func count(for filter: TaskFilter) -> Int {
-        store.tasks.filter { filter.matches($0) }.count
+        store.tasks.filter { filter.matches($0) && (store.projectFilter == nil || $0.project == store.projectFilter) }.count
     }
 }
 
@@ -273,6 +282,14 @@ private struct TaskRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     Text(task.issueKey).font(.system(.body, design: .monospaced).weight(.semibold))
+                    if store.projects.count > 1, store.projectFilter == nil, let project = store.projectTitle(task.project) {
+                        Text(project)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                            .foregroundStyle(AppTheme.accent)
+                            .lineLimit(1)
+                    }
                     Text(task.summary).lineLimit(1)
                 }
                 if task.state == "blocked", let reason = task.blockedReason {

@@ -50,6 +50,7 @@ MIGRATED_COLUMNS = {
     "agents": "TEXT",
     "agent_sessions": "TEXT",  # CLI coding sessions to resume, by role: {backend|frontend: id} (JSON)
     "recheck": "INTEGER NOT NULL DEFAULT 0",  # 1: the next resume only reruns checks and UI capture, no agent turn
+    "project": "TEXT",  # id of the project whose query found the issue; its repository holds the worktree
     "auto_resumed": "TEXT",  # issue keys this task was last resumed for automatically once they were done (JSON list)
 }
 MAX_EVENT_CHARS = 8000
@@ -215,24 +216,31 @@ class Database:
                 """SELECT * FROM tasks WHERE state IN ('resume_pending','interrupted')
                    AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY created_at""", (_now(),))]
 
-    def reconcile_queue(self, issues: Iterable[tuple[str, str] | dict]) -> None:
+    def reconcile_queue(self, issues: Iterable[tuple[str, str] | dict], project: str | None = None) -> None:
         """Archive waiting issues outside a complete JQL snapshot; preserve work history.
 
         Queued and blocked issues follow Jira (a blocker finishing re-queues the issue);
         every other state belongs to the agent or a human and is left alone.
+        With a project, the snapshot is that project's query: only its own waiting rows are archived, and a waiting
+        issue another project held moves to this one. Started work keeps its project.
         """
         now = _now()
         items = [issue if isinstance(issue, dict) else {"key": issue[0], "summary": issue[1]} for issue in issues]
         keys = {item["key"] for item in items}
         with self.connect() as db:
-            for row in db.execute("SELECT issue_key FROM tasks WHERE state IN ('queued','blocked')").fetchall():
+            waiting = "SELECT issue_key FROM tasks WHERE state IN ('queued','blocked')"
+            rows = db.execute(waiting + " AND project IS ?", (project,)) if project else db.execute(waiting)
+            for row in rows.fetchall():
                 if row[0] not in keys:
                     db.execute("UPDATE tasks SET state='excluded', updated_at=? WHERE issue_key=?", (now, row[0]))
             for item in items:
                 blocked = item.get("blocked_reason") or None
                 db.execute(
-                    """INSERT INTO tasks(issue_key,summary,state,description,issue_type,priority,blocked_reason,created_at,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_key) DO UPDATE SET
+                    """INSERT INTO tasks(issue_key,summary,state,description,issue_type,priority,blocked_reason,project,
+                    created_at,updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_key) DO UPDATE SET
+                    project=CASE WHEN tasks.state IN ('excluded','queued','blocked') OR tasks.project IS NULL
+                                 THEN COALESCE(excluded.project, tasks.project) ELSE tasks.project END,
                     summary=excluded.summary,
                     updated_at=CASE WHEN tasks.state IN ('excluded','queued','blocked') THEN excluded.updated_at ELSE tasks.updated_at END,
                     description=COALESCE(excluded.description, tasks.description),
@@ -241,7 +249,7 @@ class Database:
                     blocked_reason=excluded.blocked_reason,
                     state=CASE WHEN tasks.state IN ('excluded','queued','blocked') THEN excluded.state ELSE tasks.state END""",
                     (item["key"], item["summary"], "blocked" if blocked else "queued", item.get("description"),
-                     item.get("issue_type"), item.get("priority"), blocked, now, now),
+                     item.get("issue_type"), item.get("priority"), blocked, project, now, now),
                 )
 
     def reset_task(self, issue_key: str, state: TaskState, *, retry_note: str | None = None) -> None:
@@ -289,6 +297,11 @@ class Database:
         with self.connect() as db:
             db.execute("PRAGMA incremental_vacuum")
         return removed
+
+    def adopt_unassigned(self, project: str) -> int:
+        """Give tasks from before projects existed to the project the old configuration became."""
+        with self.connect() as db:
+            return db.execute("UPDATE tasks SET project=? WHERE project IS NULL", (project,)).rowcount
 
     def task_keys(self) -> set[str]:
         with self.connect() as db:

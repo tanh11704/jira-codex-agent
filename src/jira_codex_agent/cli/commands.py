@@ -13,6 +13,9 @@ import typer
 from jira_codex_agent.config import Settings
 
 app = typer.Typer(help="Control the Jira Codex background agent.", no_args_is_help=True)
+projects_app = typer.Typer(help="Projects: one Jira query and repository each, with their own prompt and checks.",
+                           no_args_is_help=True)
+app.add_typer(projects_app, name="projects")
 
 
 def _settings() -> Settings:
@@ -77,7 +80,7 @@ def _print_tasks(command: str) -> None:
         typer.echo("No tasks.")
         return
     for task in tasks:
-        typer.echo(f"{task['issue_key']:<14} {task['state']:<10} {task['summary']}")
+        typer.echo(f"{task['issue_key']:<14} {task.get('project') or '-':<14} {task['state']:<12} {task['summary']}")
 
 
 @app.command("tasks")
@@ -177,3 +180,86 @@ def install_launchd(
     typer.echo("Edit the Python path and WorkingDirectory in the plist, then run:")
     typer.echo(f"  cp {template} ~/Library/LaunchAgents/com.jira-codex-agent.plist")
     typer.echo("  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jira-codex-agent.plist")
+
+
+def _store():
+    from jira_codex_agent.projects import ProjectStore
+
+    store = ProjectStore()
+    store.migrate_legacy(_settings_or_none())
+    return store
+
+
+def _settings_or_none():
+    try:
+        return _settings()
+    except Exception:
+        return None
+
+
+@projects_app.command('list')
+def projects_list() -> None:
+    """List projects in sync order."""
+    store = _store()
+    projects = store.list()
+    if not projects:
+        typer.echo(f'No projects in {store.root}. Add one with `jira-codex-agent projects add`.')
+    for project in projects:
+        state = 'on ' if project.enabled else 'off'
+        typer.echo(f'{project.id:<16} {state} {project.base_branch:<10} {project.repository}  [{project.jira_jql}]')
+    for folder, error in store.errors.items():
+        typer.echo(f'{folder:<16} BROKEN {error}')
+
+
+@projects_app.command('add')
+def projects_add(
+    repository: Path = typer.Argument(..., help='Local clone the agent works in'),
+    jql: str = typer.Option(..., '--jql', help="Jira query for this project's issues"),
+    project_id: str = typer.Option('', '--id', help='Folder name; defaults to the repository name'),
+    name: str = typer.Option('', '--name'),
+    base_branch: str = typer.Option('main', '--base'),
+    language: str = typer.Option('Vietnamese', '--language', help='Language of reports and questions'),
+    check: list[str] = typer.Option([], '--check', help='Local check command, repeatable, run in order'),
+    setup: str = typer.Option('', '--setup', help='Command that prepares a fresh base worktree'),
+    approve: list[str] = typer.Option([], '--approve', help='Command pattern approved without a human, repeatable'),
+    prompt: Path | None = typer.Option(None, '--prompt', help='Markdown file with the coder rules for this repository'),
+    ui_capture: bool = typer.Option(True, '--ui-capture/--no-ui-capture'),
+) -> None:
+    """Add a project, or replace one with the same id."""
+    from jira_codex_agent.projects import Project, slug
+
+    repository = repository.expanduser().resolve()
+    if not (repository / '.git').exists():
+        raise typer.BadParameter(f'{repository} is not a Git repository')
+    store = _store()
+    project = Project(id=project_id or slug(repository.name), name=name or repository.name, jira_jql=jql,
+                      repository=repository, base_branch=base_branch, language=language, verify_commands=check,
+                      baseline_setup_command=setup, auto_approve_commands=approve, ui_capture=ui_capture,
+                      order=max((p.order for p in store.list()), default=0) + 1,
+                      task_prompt=prompt.read_text(encoding='utf-8') if prompt else '')
+    folder = store.save(project)
+    typer.echo(f'Saved project {project.id} in {folder}. The daemon picks it up on its next cycle.')
+
+
+@projects_app.command('remove')
+def projects_remove(project_id: str) -> None:
+    """Delete a project's configuration. Its tasks, worktrees and branches are kept."""
+    _store().remove(project_id)
+    typer.echo(f'Removed project {project_id}.')
+
+
+@projects_app.command('enable')
+def projects_enable(project_id: str, enabled: bool = typer.Option(True, '--on/--off')) -> None:
+    store = _store()
+    project = store.get(project_id)
+    if not project:
+        raise typer.BadParameter(f'No project {project_id}')
+    store.save(project.model_copy(update={'enabled': enabled}))
+    typer.echo(f"Project {project_id} {'enabled' if enabled else 'disabled'}.")
+
+
+@projects_app.command('path')
+def projects_path(project_id: str = typer.Argument('')) -> None:
+    """Print the folder holding the projects (or one project), to edit its prompt files directly."""
+    store = _store()
+    typer.echo(store.path(project_id) if project_id else store.root)

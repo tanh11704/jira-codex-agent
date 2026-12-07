@@ -16,6 +16,7 @@ from jira_codex_agent.config import Settings
 from jira_codex_agent.git.worktree import WorktreeManager
 from jira_codex_agent.jira.client import JiraClient
 from jira_codex_agent.macos import Notifier, SleepGuard
+from jira_codex_agent.projects import ProjectStore
 from jira_codex_agent.scheduler.orchestrator import Orchestrator
 from jira_codex_agent.storage.database import Database, TaskState
 
@@ -46,6 +47,18 @@ class ControlServer:
             if command == "status":
                 coding = self.database.list_tasks(TaskState.CODING)
                 response = {"running": True, "paused": self.database.is_paused(), "current": coding[0] if coding else None}
+            elif command == 'projects':
+                store = self.orchestrator.projects if self.orchestrator else None
+                if store is None:
+                    raise ValueError('Projects unavailable')
+                projects = store.list()
+                counts: dict[str, dict[str, int]] = {}
+                for task in self.database.list_tasks():
+                    states = counts.setdefault(task.get('project') or '', {})
+                    states[task['state']] = states.get(task['state'], 0) + 1
+                response = {'projects': [{**project.model_dump(mode='json'), 'title': project.title,
+                                          'tasks': counts.get(project.id, {})} for project in projects],
+                            'errors': store.errors, 'path': str(store.root)}
             elif command == "tasks":
                 # Large per-task blobs are served by task:<key> only.
                 response = {"tasks": [{k: v for k, v in row.items() if k not in ('prompt', 'progress', 'result')}
@@ -166,7 +179,7 @@ class ControlServer:
                         raise ValueError('Only finished tasks can be cleaned up; use discard for others')
                     if not self.orchestrator or not task.get('worktree'):
                         raise ValueError('No worktree to remove')
-                    await self.orchestrator.worktrees.remove(key, Path(task['worktree']))
+                    await self.orchestrator.remove_worktree(key, Path(task['worktree']))
                     self.database.update_task(key, TaskState(task['state']), worktree=None)
                 response = {'paused': self.database.is_paused()}
             else:
@@ -193,6 +206,13 @@ async def run_daemon(settings: Settings | None = None) -> None:
     database = Database(settings.database_path, max_events_per_task=settings.max_events_per_task)
     database.initialize()
     database.recover_interrupted()
+    projects = ProjectStore()
+    if migrated := projects.migrate_legacy(settings):
+        adopted = database.adopt_unassigned(migrated.id)
+        logging.getLogger(__name__).info('existing configuration became project %s (%d task(s))', migrated.id, adopted)
+    if not projects.has_projects():
+        logging.getLogger(__name__).warning('no projects configured in %s; the daemon idles until one is added',
+                                            projects.root)
     control = ControlServer(settings.socket_path, database)
     server = await control.start()
     jira = JiraClient(settings.jira_url, settings.jira_email, settings.jira_api_token.get_secret_value())
@@ -209,7 +229,8 @@ async def run_daemon(settings: Settings | None = None) -> None:
                     auto_approve=settings.auto_approve_commands,
                     network_access=settings.codex_network_access),
         QuotaReader(settings.codex_command),
-        WorktreeManager(settings.repository, settings.worktree_root, settings.base_branch),
+        # Each task gets its project's repository; this one only serves code paths outside a project.
+        WorktreeManager(settings.repository or settings.data_dir, settings.worktree_root, settings.base_branch),
         notify=Notifier(settings.notifications),
         sleep_guard=SleepGuard(settings.prevent_sleep),
         claude=ClaudeRunner(settings.claude_command, settings.claude_model, settings.claude_effort,
@@ -217,6 +238,7 @@ async def run_daemon(settings: Settings | None = None) -> None:
         claude_quota=ClaudeQuotaReader(settings.claude_command, cwd=settings.data_dir) if 'claude' in agents else None,
         antigravity=AntigravityRunner(settings.antigravity_command, settings.antigravity_model,
                                       settings.claude_timeout_seconds) if 'antigravity' in agents else None,
+        projects=projects,
     )
     control.orchestrator = orchestrator
     try:

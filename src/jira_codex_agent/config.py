@@ -49,8 +49,11 @@ class Settings(BaseSettings):
     jira_jql: str = "assignee = currentUser() AND statusCategory = 'To Do' ORDER BY priority DESC, created ASC"
     jira_poll_seconds: int = Field(default=600, ge=60)
 
-    repository: Path
+    # Legacy single-repository settings. Projects (~/.config/jira-codex-agent/projects) replace them; on first start
+    # they become the first project.
+    repository: Path | None = None
     base_branch: str = "main"
+    report_language: str = "Vietnamese"
     worktree_root: Path = Path("~/.local/share/jira-codex-agent/worktrees")
     data_dir: Path = Path("~/.local/share/jira-codex-agent")
     socket_path: Path = Path("~/.local/share/jira-codex-agent/agent.sock")
@@ -183,10 +186,15 @@ class Settings(BaseSettings):
     def strip_url(cls, value: str) -> str:
         return value.rstrip("/")
 
+    @field_validator("repository", mode="before")
+    @classmethod
+    def optional_repository(cls, value):
+        return None if value is None or not str(value).strip() else value
+
     @field_validator("repository", "worktree_root", "data_dir", "socket_path", "log_path")
     @classmethod
-    def expand_path(cls, value: Path) -> Path:
-        return value.expanduser().resolve()
+    def expand_path(cls, value: Path | None) -> Path | None:
+        return value.expanduser().resolve() if value is not None else None
 
     @property
     def database_path(self) -> Path:

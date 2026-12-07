@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import json
 import re
@@ -9,7 +10,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,11 +28,12 @@ from jira_codex_agent.codex.models import CodexRunResult, RunOutcome
 from jira_codex_agent.codex.quota import QuotaReader
 from jira_codex_agent.codex.report import REPORT_SCHEMA, output_contract, parse_report
 from jira_codex_agent.codex.runner import CodexRunner
-from jira_codex_agent.config import DEFAULT_DECIDE_INSTRUCTIONS, Settings
+from jira_codex_agent.config import DEFAULT_DECIDE_INSTRUCTIONS, DEFAULT_TASK_INSTRUCTIONS, Settings
 from jira_codex_agent.git.worktree import WorktreeManager
 from jira_codex_agent.jira.client import JiraClient
 from jira_codex_agent.jira.models import JiraIssue, adf_to_text
 from jira_codex_agent.macos import SleepGuard
+from jira_codex_agent.projects import Project, ProjectStore, project_settings
 from jira_codex_agent.storage.database import Database, TaskState
 from jira_codex_agent.verify.checks import (CheckResult, check_fix_prompt, checks_section, failure_feedback,
                                             failure_signature, killed_by_timeout, run_check, timed_out)
@@ -79,11 +81,22 @@ class Orchestrator:
         claude: ClaudeRunner | None = None,
         claude_quota: ClaudeQuotaReader | None = None,
         antigravity: AntigravityRunner | None = None,
+        projects: ProjectStore | None = None,
     ) -> None:
+        # Without a project store the daemon works on the single repository in settings (older configurations, tests).
+        self.projects = projects
+        # The project of the task being handled, so settings/worktrees resolve to its repository. A context variable
+        # follows each asyncio task, so background decision passes keep their own project.
+        self._scope: contextvars.ContextVar[tuple[Project, Settings, WorktreeManager] | None] = \
+            contextvars.ContextVar(f'project-{id(self)}', default=None)
+        self._managers: dict[tuple, WorktreeManager] = {}
+        self._last_run: dict[str, float] = {}  # project id → when it last started a task, for round-robin
         self.settings = settings
         self.database = database
         self.jira = jira
         self.runner = runner
+        if projects is not None and runner is not None and hasattr(runner, 'auto_approve'):
+            runner.auto_approve = self._auto_approve_patterns  # read per approval, in the running task's project
         self.quota = quota
         self.worktrees = worktrees
         self.claude = claude
@@ -104,14 +117,102 @@ class Orchestrator:
         self._baseline: dict[str, dict[str, dict]] = {}  # base commit → command → {ok, signature}
         self._background: set[asyncio.Task] = set()
 
+    # Projects
+
+    @property
+    def settings(self) -> Settings:
+        scope = self._scope.get()
+        return scope[1] if scope else self._settings
+
+    @settings.setter
+    def settings(self, value: Settings) -> None:
+        self._settings = value
+
+    @property
+    def worktrees(self) -> WorktreeManager:
+        scope = self._scope.get()
+        return scope[2] if scope else self._worktrees
+
+    @worktrees.setter
+    def worktrees(self, value: WorktreeManager) -> None:
+        self._worktrees = value
+
+    @property
+    def project(self) -> Project | None:
+        scope = self._scope.get()
+        return scope[0] if scope else None
+
+    def _project(self, project_id: str | None) -> Project:
+        project = self.projects.get(project_id) if project_id else None
+        if project is None:
+            raise ValueError(f"Project '{project_id}' is not configured; add it again or delete the task"
+                             if project_id else 'Task has no project')
+        return project
+
+    @contextmanager
+    def in_project(self, key: str | None = None, project: Project | None = None):
+        """Resolve settings and worktrees to a task's project (by issue key) for the duration of the block."""
+        if self.projects is None:
+            yield None
+            return
+        if project is None:
+            project = self._project((self.database.get_task(key) or {}).get('project'))
+        settings = project_settings(self._settings, project)
+        identity = (project.id, settings.repository, settings.worktree_root, settings.base_branch)
+        manager = self._managers.get(identity)
+        if manager is None:
+            manager = self._managers[identity] = WorktreeManager(settings.repository, settings.worktree_root,
+                                                                 settings.base_branch)
+        token = self._scope.set((project, settings, manager))
+        try:
+            yield project
+        finally:
+            self._scope.reset(token)
+
+    def _auto_approve_patterns(self) -> list[str]:
+        return list(self.settings.auto_approve_commands)
+
+    def _language(self) -> str:
+        return self.project.language if self.project else self._setting('report_language', 'Vietnamese')
+
+    def _contract(self) -> str:
+        return output_contract(self._setting('approval_timeout_seconds', 0), self._language())
+
+    def _task_instructions(self) -> str:
+        if self.project:
+            return self.project.task_prompt or DEFAULT_TASK_INSTRUCTIONS
+        return self.settings.task_instructions
+
+    def _decide_instructions(self) -> str:
+        if self.project:
+            return self.project.decide_prompt or DEFAULT_DECIDE_INSTRUCTIONS
+        return self._setting('decide_instructions', None) or DEFAULT_DECIDE_INSTRUCTIONS
+
     def _setting(self, name: str, default):
         return getattr(self.settings, name, default)
 
     async def sync_jira(self) -> list[JiraIssue]:
         async with self.jira_sync_lock:
-            issues = await self.jira.search(self.settings.jira_jql)
             flag_field = await self.jira.flag_field() if hasattr(self.jira, 'flag_field') else None
-            self.database.reconcile_queue([self._queue_item(issue, flag_field) for issue in issues])
+            if self.projects is None:
+                issues = await self.jira.search(self.settings.jira_jql)
+                self.database.reconcile_queue([self._queue_item(issue, flag_field) for issue in issues])
+                return issues
+            issues, claimed = [], set()
+            for project in self.projects.list():
+                if not project.enabled:
+                    continue
+                try:
+                    found = await self.jira.search(project.jira_jql)
+                except Exception as exc:
+                    # A broken query must not archive that project's queue or stop the other projects.
+                    log.warning('Jira search for project %s failed: %s', project.id, exc)
+                    continue
+                # An issue two queries match belongs to the first project in order.
+                own = [issue for issue in found if issue.key not in claimed]
+                claimed |= {issue.key for issue in own}
+                self.database.reconcile_queue([self._queue_item(issue, flag_field) for issue in own], project.id)
+                issues += own
             return issues
 
     @staticmethod
@@ -200,10 +301,12 @@ class Orchestrator:
         # Re-select recovery work on the next cycle instead of starting a new issue.
         if self.database.due_recovery():
             return True
-        queued_keys = {row["issue_key"] for row in queued}
-        issue = next((item for item in issues if item.key in queued_keys), None)
-        if issue is None:
+        projects = {row["issue_key"]: row.get("project") for row in queued}
+        candidates = [item for item in issues if item.key in projects]
+        if not candidates:
             return False
+        # Take turns between projects: the first queued issue of the project that started a task longest ago.
+        issue = min(candidates, key=lambda item: self._last_run.get(projects[item.key] or '', 0.0))
         await self.process(issue)
         return True
 
@@ -212,7 +315,9 @@ class Orchestrator:
         self.abort_event.clear()
         self.idle_event.clear()
         try:
-            with self.sleep_guard.hold():
+            with self.in_project(issue.key) as project, self.sleep_guard.hold():
+                if project is not None:
+                    self._last_run[project.id] = time.monotonic()
                 await self._process(issue, resume)
         except Exception as exc:
             log.exception("task %s failed", issue.key)
@@ -563,7 +668,7 @@ class Orchestrator:
             self.database.append_event(key, 'lifecycle', f'{agent} fixing failed check {failed} (round {attempt + 1}/{rounds})')
             skipped = commands[len(results):] if failed != CAPTURE_COMMAND else []
             feedback = failure_feedback(failures, skipped)
-            result = await fix(check_fix_prompt(feedback, output_contract(self._setting('approval_timeout_seconds', 0))), result)
+            result = await fix(check_fix_prompt(feedback, self._contract()), result)
         return result
 
     async def _capture_ui(self, key: str, worktree: Path, captures: list[dict], timeout: int) -> CaptureResult:
@@ -697,7 +802,8 @@ class Orchestrator:
 
     def _baseline_path(self) -> Path | None:
         data_dir = self._setting('data_dir', None)
-        return Path(data_dir) / 'baseline-checks.json' if data_dir else None
+        name = f'baseline-checks-{self.project.id}.json' if self.project else 'baseline-checks.json'
+        return Path(data_dir) / name if data_dir else None
 
     def _load_baseline(self) -> dict:
         path = self._baseline_path()
@@ -785,7 +891,11 @@ class Orchestrator:
                 continue
             self.database.update_task(key, TaskState.NEEDS_HUMAN, auto_resumed=needed)
             if task.get('worktree') and Path(task['worktree']).is_dir():
-                problem = await self.worktrees.update_base(Path(task['worktree']))
+                try:
+                    with self.in_project(key):
+                        problem = await self.worktrees.update_base(Path(task['worktree']))
+                except ValueError as exc:
+                    problem = str(exc)
                 if problem:
                     self.database.append_event(key, 'lifecycle', f"{', '.join(needed)} done, but the worktree was not "
                                                f'updated onto the latest base: {problem}. Update it and resume.')
@@ -851,9 +961,8 @@ class Orchestrator:
         and a summary."""
         name = self._pass_name('decide')
         self.database.append_event(key, 'lifecycle', f'{name} deciding {len(questions)} open question(s) as product owner')
-        instructions = self._setting('decide_instructions', None) or DEFAULT_DECIDE_INSTRUCTIONS
-        outcome = await self._ask('decide', key, decide_prompt(task_text, plan, questions, instructions), worktree,
-                                  DECIDE_SCHEMA)
+        prompt = decide_prompt(task_text, plan, questions, self._decide_instructions(), self._language())
+        outcome = await self._ask('decide', key, prompt, worktree, DECIDE_SCHEMA)
         if not outcome.ok:
             self.database.append_event(key, 'lifecycle', f'{name} could not decide: {outcome.error}')
             return [], None
@@ -912,7 +1021,7 @@ class Orchestrator:
             self.database.update_task(issue.key, TaskState.CODING, phase='coding')
             self.database.append_event(issue.key, 'lifecycle',
                                        f'{agent} continuing with the decisions (round {attempt + 1}/{rounds})')
-            result = await fix(decisions_prompt(answers, output_contract(self._setting('approval_timeout_seconds', 0))),
+            result = await fix(decisions_prompt(answers, self._contract()),
                                result)
             result = await self._verify(issue.key, worktree, result, fix, agent)
         return result
@@ -950,27 +1059,31 @@ class Orchestrator:
 
     async def _decide_waiting(self, key: str) -> None:
         try:
-            task = self.database.get_task(key) or {}
-            questions = json.loads(task['report']).get('questions') or []
-            issue = await self.jira.get_issue(key)
-            worktree = Path(task['worktree']) if task.get('worktree') and Path(task['worktree']).is_dir() \
-                else Path(self.settings.repository)
-            answers, summary = await self._decide(key, self._task_text(issue, task), task.get('plan'), questions, worktree)
-            task = self.database.get_task(key) or {}
-            if task.get('state') not in ('needs_human', 'failed', 'interrupted'):
-                return  # the human answered or discarded it meanwhile
-            if not answers:
-                self.notify(f'{key}: agent could not decide', 'Answer the questions yourself')
-                return
-            self._record_decisions(key, answers, summary, 'manual')
-            self.database.append_event(key, 'lifecycle', f'Agent answered {len(answers)} question(s); resuming')
-            self.database.request_resume(key)
-            self.wake_event.set()
+            with self.in_project(key):
+                await self._decide_waiting_in_project(key)
         except Exception as exc:
             log.exception("deciding %s failed", key)
             self.database.append_event(key, 'error', f'Agent decision failed: {exc}')
         finally:
             self._deciding.discard(key)
+
+    async def _decide_waiting_in_project(self, key: str) -> None:
+        task = self.database.get_task(key) or {}
+        questions = json.loads(task['report']).get('questions') or []
+        issue = await self.jira.get_issue(key)
+        worktree = Path(task['worktree']) if task.get('worktree') and Path(task['worktree']).is_dir() \
+            else Path(self.settings.repository)
+        answers, summary = await self._decide(key, self._task_text(issue, task), task.get('plan'), questions, worktree)
+        task = self.database.get_task(key) or {}
+        if task.get('state') not in ('needs_human', 'failed', 'interrupted'):
+            return  # the human answered or discarded it meanwhile
+        if not answers:
+            self.notify(f'{key}: agent could not decide', 'Answer the questions yourself')
+            return
+        self._record_decisions(key, answers, summary, 'manual')
+        self.database.append_event(key, 'lifecycle', f'Agent answered {len(answers)} question(s); resuming')
+        self.database.request_resume(key)
+        self.wake_event.set()
 
     async def _guarded(self, key: str, work) -> tuple[bool, object]:
         """Await work unless the daemon stops or the user aborts first; returns (finished, result)."""
@@ -1053,7 +1166,7 @@ class Orchestrator:
         name = self._pass_name('plan')
         self.database.append_event(issue.key, 'lifecycle', f'{name} planning')
         outcome = await self._ask('plan', issue.key, plan_prompt(self._task_text(issue, task),
-                                                                 self.settings.task_instructions), worktree, PLAN_SCHEMA)
+                                                                 self._task_instructions()), worktree, PLAN_SCHEMA)
         if not outcome.ok:
             self.database.append_event(issue.key, 'lifecycle', f'{name} plan unavailable; '
                                        f"{CODER_NAMES[self._role('backend')['agent']]} plans alone: {outcome.error}")
@@ -1120,7 +1233,7 @@ class Orchestrator:
         frontend = await coder.fix(
             'The backend part is done. Now implement the frontend part of the issue in this worktree on top of it, '
             'following the same rules and plan, declare the changed screens in "ui_captures" and report on the whole issue.\n\n'
-            + output_contract(self._setting('approval_timeout_seconds', 0)), result)
+            + self._contract(), result)
         frontend = await self._verify(issue.key, worktree, frontend, coder.fix, coder.name)
         return await self._settle(issue, worktree, plan, frontend, coder.fix, coder.name)
 
@@ -1157,7 +1270,7 @@ class Orchestrator:
                 break
             self.database.update_task(issue.key, TaskState.CODING, phase='fixing')
             self.database.append_event(issue.key, 'lifecycle', f'{coder.name} fixing review findings (round {attempt + 1}/{rounds})')
-            result = await coder.fix(fix_prompt(review, output_contract(self._setting('approval_timeout_seconds', 0))), result)
+            result = await coder.fix(fix_prompt(review, self._contract()), result)
             result = await self._verify(issue.key, worktree, result, coder.fix, coder.name)
         return result, review, skipped
 
@@ -1303,7 +1416,13 @@ class Orchestrator:
             self.abort_event.set()
             await asyncio.wait_for(self.idle_event.wait(), 30)
             task = self.database.get_task(key) or task
-        deleted = await self.worktrees.discard(key, Path(task['worktree']) if task.get('worktree') else None)
+        if self.projects is not None and not (task.get('project') and self.projects.get(task['project'])):
+            # Its project was removed: nothing tells which repository holds the branch, so only the task is reset.
+            deleted = []
+            log.warning('task %s has no configured project; its worktree and branch were left in place', key)
+        else:
+            with self.in_project(key):
+                deleted = await self.worktrees.discard(key, Path(task['worktree']) if task.get('worktree') else None)
         if task.get('session_id') and hasattr(self.runner, 'archive_thread'):
             try:
                 await self.runner.archive_thread(task['session_id'])
@@ -1316,6 +1435,10 @@ class Orchestrator:
                                      retry_note=(note or None) if mode == 'retry' else None)
         self.wake_event.set()
         return deleted
+
+    async def remove_worktree(self, key: str, path: Path) -> None:
+        with self.in_project(key):
+            await self.worktrees.remove(key, path)
 
     async def _respect_quota(self) -> bool:
         while not self.stop_event.is_set():
@@ -1386,7 +1509,13 @@ Description:
         checks = checks_section(commands) if (commands := self._verify_commands()) else ''
         shots = capture_section() if self._setting('ui_capture', True) else ''
         return f"""{self._task_text(issue, task, scope)}{plan_section(plan) if plan else ''}
-{self.settings.task_instructions}
+{self._project_section()}{self._task_instructions()}
 {checks}{shots}
-{output_contract(self._setting('approval_timeout_seconds', 0))}
+{self._contract()}
 """
+
+    def _project_section(self) -> str:
+        if not self.project:
+            return ''
+        return (f"PROJECT\n{self.project.title}: repository {self.settings.repository}, base branch "
+                f"{self.settings.base_branch}, report language {self.project.language}.\n\n")
