@@ -44,8 +44,11 @@ class ClaudeRunner:
 
     def arguments(self, schema: dict, *, write: bool = False, session_id: str | None = None,
                   resume: str | None = None, model: str | None = None, effort: str | None = None) -> list[str]:
+        # The daemon's sessions only need the repository: the user's MCP servers, skills and commands would add about
+        # 30k tokens of tool listings to every turn (and tempt a planner to call Jira or Docs tools itself).
         args = [self.command, '-p', '--output-format', 'stream-json', '--verbose',
-                '--permission-mode', 'dontAsk', '--json-schema', json.dumps(schema)]
+                '--permission-mode', 'dontAsk', '--json-schema', json.dumps(schema),
+                '--strict-mcp-config', '--disable-slash-commands']
         if write:
             args.extend(['--tools', *WRITE_TOOLS, '--allowedTools', *WRITE_TOOLS, '--disallowedTools', *DENIED_WRITE_TOOLS])
         else:

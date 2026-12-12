@@ -49,6 +49,7 @@ async def test_runner_returns_structured_output_and_logs_tools(tmp_path):
     assert (tmp_path / 'stdin.txt').read_text() == 'Plan TM-1'
     args = (tmp_path / 'args.txt').read_text()
     assert '--permission-mode dontAsk' in args and '--model opus' in args and '--effort high' in args
+    assert '--strict-mcp-config' in args and '--disable-slash-commands' in args
     assert '--max-turns 30' in args
     assert 'Edit' not in args and 'Write' not in args
 
