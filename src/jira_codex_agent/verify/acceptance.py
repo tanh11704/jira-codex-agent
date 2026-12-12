@@ -6,6 +6,7 @@ command patterns: they run outside the agent's sandbox.
 """
 from __future__ import annotations
 
+import hashlib
 import shutil
 from pathlib import Path
 
@@ -48,6 +49,19 @@ def test_files(worktree: Path, evidence: list[dict]) -> list[str]:
             if path.is_relative_to(root) and path.is_file():
                 files.add(str(path.relative_to(root)))
     return sorted(files)
+
+
+def digest(worktree: Path, files: list[str]) -> str:
+    """A fingerprint of the test files copied onto the base: while it holds, results there cannot change."""
+    hasher = hashlib.sha256()
+    for name in sorted(files):
+        hasher.update(name.encode() + b'\0')
+        try:
+            hasher.update((worktree / name).read_bytes())
+        except OSError:
+            hasher.update(b'missing')
+        hasher.update(b'\0')
+    return hasher.hexdigest()[:16]
 
 
 def copy_tests(worktree: Path, base: Path, files: list[str]) -> None:

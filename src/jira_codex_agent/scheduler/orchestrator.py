@@ -43,6 +43,7 @@ from jira_codex_agent.verify.checks import (CheckResult, check_fix_prompt, check
                                             scope_files, scoped, timed_out)
 from jira_codex_agent import epics
 from jira_codex_agent.verify import acceptance as acceptance_check
+from jira_codex_agent.verify import batch as batch_check
 from jira_codex_agent.verify import mutation as mutation_check
 from jira_codex_agent.verify import risk as risk_check
 from jira_codex_agent.verify.images import changed_image_references, is_declared
@@ -827,7 +828,7 @@ class Orchestrator:
         sha = await self._base_commit(worktree)
         if not sha:
             return False
-        entry = self._baseline.get(sha, {}).get(failed.command) or self._load_baseline().get(sha, {}).get(failed.command)
+        entry = self._baseline_entry(sha, failed.command)
         if entry is None:
             self.database.append_event(key, 'lifecycle', f'Checking whether {failed.command} also fails on base {sha[:10]}')
             base = await self._run_on_base(key, sha, failed.command, timeout)
@@ -902,7 +903,7 @@ class Orchestrator:
 
         Only commands matching the project's approved patterns run: they come from the agent and run unsandboxed."""
         patterns = list(self._setting('auto_approve_commands', None) or [])
-        evidence, outputs, here, there = [], {}, {}, {}
+        evidence, pending = [], []
         for item in claimed:
             command = str(item.get('command') or '').strip()
             if not command:
@@ -910,29 +911,83 @@ class Orchestrator:
             elif not acceptance_check.runnable(item, patterns):
                 evidence.append({**item, 'status': acceptance_check.NOT_RUN})
             else:
-                if command not in here:
-                    result = await run_check(command, worktree, timeout)
-                    here[command] = result.ok
-                    outputs[command] = result.output
-                    self.database.append_event(key, 'check', f"acceptance {item.get('id')}: {command} → "
-                                               + ('PASS' if result.ok else 'FAIL') + ('' if result.ok else '\n' + result.output))
-                evidence.append({**item, 'status': acceptance_check.PASSES if here[command] else acceptance_check.FAILS})
-        passing = [item for item in evidence if item['status'] == acceptance_check.PASSES]
+                evidence.append(entry := {**item})
+                pending.append((entry, command))
+        here = await self._run_acceptance(key, worktree, [command for _, command in pending], timeout)
+        outputs = {command: result.output for command, result in here.items()}
+        for entry, command in pending:
+            result = here[command]
+            entry['status'] = acceptance_check.PASSES if result.ok else acceptance_check.FAILS
+            self.database.append_event(key, 'check', f"acceptance {entry.get('id')}: {command} → "
+                                       + ('PASS' if result.ok else 'FAIL') + ('' if result.ok else '\n' + result.output))
+        passing = [(entry, command) for entry, command in pending if entry['status'] == acceptance_check.PASSES]
         if passing and self._setting('baseline_checks', True) and (sha := await self._base_commit(worktree)):
-            base = await self._prepare_base(key, sha, timeout)
-            if base is not None:
-                files = acceptance_check.test_files(worktree, passing)
-                acceptance_check.copy_tests(worktree, base, files)
-                self.database.append_event(key, 'lifecycle', f'Running {len(passing)} acceptance test(s) on base '
-                                           f'{sha[:10]} with {len(files)} test file(s) copied in')
-                for item in passing:
-                    command = item['command'].strip()
-                    if command not in there:
-                        there[command] = (await run_check(command, base, timeout)).ok
-                    item['status'] = acceptance_check.PASSES_ON_BASE if there[command] else acceptance_check.PROVEN
-                    self.database.append_event(key, 'check', f"acceptance {item.get('id')} on base: {command} → "
-                                               + ('PASS (does not detect the change)' if there[command] else 'FAIL (as expected)'))
+            there = await self._acceptance_on_base(key, worktree, sha, [entry for entry, _ in passing],
+                                                   list(dict.fromkeys(command for _, command in passing)), timeout)
+            for entry, command in passing:
+                if command not in there:
+                    continue  # the base could not be prepared: stays PASSES
+                entry['status'] = acceptance_check.PASSES_ON_BASE if there[command] else acceptance_check.PROVEN
+                self.database.append_event(key, 'check', f"acceptance {entry.get('id')} on base: {command} → "
+                                           + ('PASS (does not detect the change)' if there[command] else 'FAIL (as expected)'))
         return evidence, outputs
+
+    async def _acceptance_on_base(self, key: str, worktree: Path, sha: str, passing: list[dict], commands: list[str],
+                                  timeout: int) -> dict[str, bool]:
+        """Command → passes on the base commit with the task's test files copied in.
+
+        Remembered per base commit and test-file fingerprint: a fix round that leaves those tests alone (the usual
+        case, e.g. a frontend fix) cannot change what the base does with them, so they are not run there again."""
+        files = acceptance_check.test_files(worktree, passing)
+        digest = acceptance_check.digest(worktree, files)
+        names = {command: f'acceptance:{digest}:{command}' for command in commands}
+        there = {command: entry['ok'] for command in commands if (entry := self._baseline_entry(sha, names[command]))}
+        missing = [command for command in commands if command not in there]
+        if not missing:
+            self.database.append_event(key, 'lifecycle', f'Acceptance results on base {sha[:10]} reused: '
+                                       'the copied test files have not changed')
+            return there
+        base = await self._prepare_base(key, sha, timeout)
+        if base is None:
+            return there
+        acceptance_check.copy_tests(worktree, base, files)
+        self.database.append_event(key, 'lifecycle', f'Running {len(missing)} acceptance test(s) on base {sha[:10]} with '
+                                   f'{len(files)} test file(s) copied in' + (f' ({len(there)} reused)' if there else ''))
+        for command, result in (await self._run_acceptance(key, base, missing, timeout)).items():
+            there[command] = result.ok
+            self._remember_baseline(sha, names[command], {'ok': result.ok})
+        return there
+
+    async def _run_acceptance(self, key: str, cwd: Path, commands: list[str], timeout: int) -> dict[str, CheckResult]:
+        """Run each command once; Maven commands for the same module share one run (see verify.batch).
+
+        A merged run that fails is read from its Surefire reports; a command they cannot settle runs on its own."""
+        results: dict[str, CheckResult] = {}
+        groups, singles = batch_check.plan(commands)
+        for group in groups:
+            started = time.time()
+            run = await run_check(group.command, cwd, timeout)
+            reports = {} if run.ok else batch_check.outcomes(cwd / group.directory, started)
+            if run.ok:
+                verdicts = {member.command: True for member in group.members}
+            elif not reports and not killed_by_timeout(run):
+                # Nothing ran (e.g. the tests do not compile): every command alone would fail the same way.
+                verdicts = {member.command: False for member in group.members}
+            else:
+                verdicts = {member.command: batch_check.verdict(member, reports) for member in group.members}
+            unsettled = [command for command, ok in verdicts.items() if ok is None]
+            self.database.append_event(key, 'lifecycle', f'{len(group.members)} acceptance command(s) ran as one Maven '
+                                       f"run → {'PASS' if run.ok else 'FAIL'} ({run.seconds}s)"
+                                       + (f'; {len(unsettled)} not in its reports, running them alone' if unsettled else ''))
+            for member in group.members:
+                if (ok := verdicts[member.command]) is not None:
+                    results[member.command] = CheckResult(command=member.command, ok=ok, seconds=run.seconds,
+                                                          exit_code=0 if ok else run.exit_code,
+                                                          output='' if ok else run.output)
+            singles.extend(unsettled)
+        for command in singles:
+            results[command] = await run_check(command, cwd, timeout)
+        return results
 
     @staticmethod
     async def _git_output(cwd: Path, *args: str) -> str | None:
@@ -955,6 +1010,9 @@ class Orchestrator:
             return json.loads(path.read_text()) if path and path.exists() else {}
         except (OSError, ValueError):
             return {}
+
+    def _baseline_entry(self, sha: str, name: str) -> dict | None:
+        return self._baseline.get(sha, {}).get(name) or self._load_baseline().get(sha, {}).get(name)
 
     def _remember_baseline(self, sha: str, command: str, entry: dict) -> None:
         self._baseline.setdefault(sha, {})[command] = entry

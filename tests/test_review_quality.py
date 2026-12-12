@@ -150,6 +150,9 @@ async def test_test_passing_on_base_goes_back_once_then_is_flagged(tmp_path):
     assert len(prompts) == 2 and 'also PASSES on the base' in prompts[1]
     assert json.loads(task['report'])['acceptance'][0]['status'] == acceptance_check.PASSES_ON_BASE
     assert task['state'] == 'review' and json.loads(task['risk'])['level'] in ('MEDIUM', 'HIGH')
+    # The second round copies the same test file onto the same base: the result there is reused, not rerun.
+    assert any('Acceptance results on base' in event['message'] and 'reused' in event['message']
+               for event in db.events('TM-1'))
 
 
 @pytest.mark.asyncio
@@ -177,6 +180,79 @@ async def test_unapproved_command_is_not_run(tmp_path):
     db, orchestrator, prompts, _ = evidence_setup(tmp_path, [report_with(rogue), report_with(rogue)])
     await orchestrator.process(issue())
     assert json.loads(db.get_task('TM-1')['report'])['acceptance'][0]['status'] == acceptance_check.NOT_RUN
+
+
+
+FAKE_MAVEN = """#!/usr/bin/env python3
+# Runs the -Dtest selection: Class#method passes when impl/<method> exists; writes Surefire XML like the real one.
+import os, sys
+with open(%r, 'a') as log:
+    log.write(' '.join(sys.argv[1:]) + '\\n')
+spec = next(arg for arg in sys.argv if arg.startswith('-Dtest='))[len('-Dtest='):]
+os.makedirs('target/surefire-reports', exist_ok=True)
+failed = False
+for entry in spec.split(','):
+    cls, _, methods = entry.partition('#')
+    cases = ''
+    for method in methods.split('+'):
+        ok = os.path.exists(os.path.join('impl', method))
+        failed = failed or not ok
+        cases += '<testcase classname="com.example.%%s" name="%%s">%%s</testcase>' %% (cls, method, '' if ok else '<failure/>')
+    with open('target/surefire-reports/TEST-com.example.%%s.xml' %% cls, 'w') as report:
+        report.write('<testsuite>%%s</testsuite>' %% cases)
+sys.exit(1 if failed else 0)
+"""
+
+
+def maven_setup(tmp_path, items, implemented=('a', 'b'), **extra):
+    """A repo with a fake ./mvnw; the task implements the named methods, the base none."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 't@e.st')
+    git(repo, 'config', 'user.name', 't')
+    calls = tmp_path / 'calls.log'
+    (repo / 'mvnw').write_text(FAKE_MAVEN % str(calls))
+    (repo / 'mvnw').chmod(0o755)
+    (repo / '.gitignore').write_text('target/\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'base')
+    task = tmp_path / 'worktrees' / 'tm-1'
+    git(repo, 'worktree', 'add', '-q', '-b', 'codex/tm-1', str(task))
+    (task / 'impl').mkdir()
+    for method in implemented:
+        (task / 'impl' / method).write_text('')
+    (task / 'ApiTests.java').write_text('class ApiTests {}\n')
+    (tmp_path / 'data').mkdir()
+    db, orchestrator, prompts = setup(tmp_path / 'data', [], [report_with(*items)], repository=repo,
+                                      worktree_root=tmp_path / 'worktrees', data_dir=tmp_path / 'data',
+                                      base_branch='main', auto_approve_commands=['./mvnw *'], **extra)
+    orchestrator.worktrees = SimpleNamespace(create=AsyncMock(return_value=task))
+    return db, orchestrator, calls
+
+
+def maven_item(ident, method):
+    return {'id': ident, 'criterion': method, 'tests': ['ApiTests.java'], 'note': '',
+            'command': f"./mvnw -q -Dtest='ApiTests#{method}' test"}
+
+
+@pytest.mark.asyncio
+async def test_maven_acceptance_tests_share_one_run_on_the_change_and_on_base(tmp_path):
+    db, orchestrator, calls = maven_setup(tmp_path, [maven_item('AC1', 'a'), maven_item('AC2', 'b')])
+    await orchestrator.process(issue())
+    evidence = json.loads(db.get_task('TM-1')['report'])['acceptance']
+    assert [item['status'] for item in evidence] == [acceptance_check.PROVEN] * 2
+    assert calls.read_text().splitlines() == ['-q -Dtest=ApiTests#a+b test'] * 2  # once here, once on base
+
+
+@pytest.mark.asyncio
+async def test_a_failing_merged_run_is_split_by_its_reports(tmp_path):
+    db, orchestrator, calls = maven_setup(tmp_path, [maven_item('AC1', 'a'), maven_item('AC2', 'b')],
+                                          implemented=('a',), verify_fix_rounds=0)
+    await orchestrator.process(issue())
+    evidence = json.loads(db.get_task('TM-1')['report'])['acceptance']
+    assert [item['status'] for item in evidence] == [acceptance_check.PROVEN, acceptance_check.FAILS]
+    assert len(calls.read_text().splitlines()) == 2  # merged run here, AC1 alone on base; no reruns one by one
 
 
 # Review verdicts
