@@ -758,6 +758,7 @@ class Orchestrator:
         return planned, unscoped
 
     async def _capture_ui(self, key: str, worktree: Path, captures: list[dict], timeout: int) -> CaptureResult:
+        self.database.update_task(key, TaskState.CODING, phase='capturing')
         self.database.append_event(key, 'lifecycle', f'Capturing {len(captures)} UI screen(s) outside the sandbox')
         data_dir = Path(self._setting('data_dir', None) or worktree.parent)
         shot = await capture_ui(worktree, captures, data_dir, timeout)
@@ -830,8 +831,10 @@ class Orchestrator:
             return False
         entry = self._baseline_entry(sha, failed.command)
         if entry is None:
+            self.database.update_task(key, TaskState.CODING, phase='checks_base')
             self.database.append_event(key, 'lifecycle', f'Checking whether {failed.command} also fails on base {sha[:10]}')
             base = await self._run_on_base(key, sha, failed.command, timeout)
+            self.database.update_task(key, TaskState.CODING, phase='verifying')
             if base is None:
                 return False
             entry = {'ok': base.ok, 'signature': base.signature}
@@ -887,6 +890,7 @@ class Orchestrator:
         if not files:
             return None
         command = mutation_check.command(self.project.mutation_command.strip(), files)
+        self.database.update_task(key, TaskState.CODING, phase='mutation')
         self.database.append_event(key, 'lifecycle', f'Mutation testing {len(files)} changed file(s)')
         result = await run_check(command, worktree, timeout, keep_output=True)
         full = result.output
@@ -913,6 +917,8 @@ class Orchestrator:
             else:
                 evidence.append(entry := {**item})
                 pending.append((entry, command))
+        if pending:
+            self.database.update_task(key, TaskState.CODING, phase='acceptance')
         here = await self._run_acceptance(key, worktree, [command for _, command in pending], timeout)
         outputs = {command: result.output for command, result in here.items()}
         for entry, command in pending:
@@ -947,6 +953,7 @@ class Orchestrator:
             self.database.append_event(key, 'lifecycle', f'Acceptance results on base {sha[:10]} reused: '
                                        'the copied test files have not changed')
             return there
+        self.database.update_task(key, TaskState.CODING, phase='acceptance_base')
         base = await self._prepare_base(key, sha, timeout)
         if base is None:
             return there

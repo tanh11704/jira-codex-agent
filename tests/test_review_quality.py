@@ -239,9 +239,18 @@ def maven_item(ident, method):
 @pytest.mark.asyncio
 async def test_maven_acceptance_tests_share_one_run_on_the_change_and_on_base(tmp_path):
     db, orchestrator, calls = maven_setup(tmp_path, [maven_item('AC1', 'a'), maven_item('AC2', 'b')])
+    phases, update = [], db.update_task
+
+    def record(key, state, **fields):
+        if fields.get('phase') and (not phases or phases[-1] != fields['phase']):
+            phases.append(fields['phase'])
+        return update(key, state, **fields)
+
+    db.update_task = record
     await orchestrator.process(issue())
     evidence = json.loads(db.get_task('TM-1')['report'])['acceptance']
     assert [item['status'] for item in evidence] == [acceptance_check.PROVEN] * 2
+    assert phases[-3:] == ['verifying', 'acceptance', 'acceptance_base']  # the UI shows which verify step runs
     assert calls.read_text().splitlines() == ['-q -Dtest=ApiTests#a+b test'] * 2  # once here, once on base
 
 

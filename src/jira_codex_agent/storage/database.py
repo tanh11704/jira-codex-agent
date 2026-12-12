@@ -39,7 +39,8 @@ MIGRATED_COLUMNS = {
     "plan": "TEXT",  # Claude's implementation plan (Markdown) handed to Codex
     "review": "TEXT",  # Claude's structured review of Codex's changes (JSON)
     "claude_usage": "TEXT",  # accumulated Claude tokens and estimated cost for this task (JSON)
-    "phase": "TEXT",  # step within coding: planning, coding, reviewing, fixing or frontend (Claude codes UI)
+    "phase": "TEXT",  # step within coding: planning, coding, reviewing, fixing, frontend (Claude codes UI), deciding, or
+                      # a verify step: verifying (local checks), checks_base, capturing, acceptance, acceptance_base, mutation
     "area": "TEXT",  # Claude's classification of the issue: frontend, backend or fullstack
     "claude_session_id": "TEXT",  # Claude Code session that codes the frontend, resumed after interruptions
     "backend_report": "TEXT",  # Codex's report on the backend half of a full-stack issue (JSON)

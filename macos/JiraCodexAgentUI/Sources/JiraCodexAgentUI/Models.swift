@@ -360,6 +360,11 @@ struct AgentTask: Codable, Identifiable, Hashable {
             case "fixing": return "Fixing review"
             case "frontend": return "\(credit(for: .frontend)?.kind?.name ?? "Agent") coding UI"
             case "verifying": return "Running checks"
+            case "checks_base": return "Checking base"
+            case "capturing": return "Capturing UI"
+            case "acceptance": return "Acceptance tests"
+            case "acceptance_base": return "Acceptance on base"
+            case "mutation": return "Mutation testing"
             case "deciding": return "Agent deciding"
             default: return "Coding"
             }
@@ -384,6 +389,10 @@ struct AgentTask: Codable, Identifiable, Hashable {
             case "reviewing": return "eye"
             case "frontend": return "paintbrush.pointed.fill"
             case "verifying": return "checklist"
+            case "checks_base", "acceptance_base": return "arrow.uturn.backward.circle"
+            case "capturing": return "camera.viewfinder"
+            case "acceptance": return "checkmark.seal"
+            case "mutation": return "ladybug"
             case "deciding": return "person.badge.shield.checkmark"
             default: return "hammer.fill"
             }
