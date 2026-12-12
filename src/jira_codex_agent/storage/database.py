@@ -41,6 +41,7 @@ MIGRATED_COLUMNS = {
     "claude_usage": "TEXT",  # accumulated Claude tokens and estimated cost for this task (JSON)
     "phase": "TEXT",  # step within coding: planning, coding, reviewing, fixing, frontend (Claude codes UI), deciding, or
                       # a verify step: verifying (local checks), checks_base, capturing, acceptance, acceptance_base, mutation
+    "role": "TEXT",  # which agent role is coding: backend or frontend; kept while phase moves through steps
     "area": "TEXT",  # Claude's classification of the issue: frontend, backend or fullstack
     "claude_session_id": "TEXT",  # Claude Code session that codes the frontend, resumed after interruptions
     "backend_report": "TEXT",  # Codex's report on the backend half of a full-stack issue (JSON)
@@ -193,7 +194,7 @@ class Database:
     def update_task(self, issue_key: str, state: TaskState, **fields: object) -> None:
         allowed = {"worktree", "session_id", "result", "error", "progress", "attempts", "next_attempt_at",
                    "report", "retry_note", "prompt", "blocked_reason", "plan", "review",
-                   "claude_usage", "phase", "area", "claude_session_id", "backend_report", "decisions", "declined_approvals",
+                   "claude_usage", "phase", "role", "area", "claude_session_id", "backend_report", "decisions", "declined_approvals",
                    "allowed_approvals", "agents", "agent_sessions", "recheck", "auto_resumed", "review_outcome", "risk",
                    "agent_tree", "acceptance", "description", "pr_url"}
         invalid = set(fields) - allowed
@@ -278,7 +279,7 @@ class Database:
         with self.connect() as db:
             cursor = db.execute(
                 """UPDATE tasks SET state=?, worktree=NULL, session_id=NULL, result=NULL, error=NULL,
-                   progress=NULL, report=NULL, prompt=NULL, plan=NULL, review=NULL, claude_usage=NULL, phase=NULL, area=NULL,
+                   progress=NULL, report=NULL, prompt=NULL, plan=NULL, review=NULL, claude_usage=NULL, phase=NULL, role=NULL, area=NULL,
                    claude_session_id=NULL, backend_report=NULL, decisions=NULL,
                    declined_approvals=NULL, allowed_approvals=NULL, agents=NULL, agent_sessions=NULL,
                    review_outcome=NULL, risk=NULL, agent_tree=NULL, acceptance=NULL,

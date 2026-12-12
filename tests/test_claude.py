@@ -260,6 +260,29 @@ async def test_interrupted_frontend_resumes_the_claude_session(tmp_path):
     assert db.get_task('TM-1')['state'] == 'review'
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fields', [
+    {'phase': 'acceptance', 'role': 'frontend'},  # stopped in a verify step of the frontend pass
+    {'phase': 'verifying', 'area': 'fullstack', 'backend_report': {'status': 'COMPLETED'}},  # a row from before roles
+])
+async def test_frontend_interrupted_in_a_later_step_still_resumes_the_frontend(tmp_path, fields):
+    db, orchestrator, prompts = setup(tmp_path, [FRONTEND_REPORT], [], claude_frontend=True, frontend_agent='claude')
+    db.update_task('TM-1', TaskState.INTERRUPTED, worktree=str(tmp_path), claude_session_id='s-1',
+                   **{'area': 'frontend', **fields})
+    await orchestrator.process(issue(), resume=db.get_task('TM-1'))
+    assert prompts == [] and orchestrator.claude.run.await_args.kwargs['resume'] == 's-1'
+    assert db.get_task('TM-1')['role'] == 'frontend'
+
+
+@pytest.mark.asyncio
+async def test_interrupted_backend_pass_resumes_the_backend_whatever_the_phase(tmp_path):
+    db, orchestrator, prompts = setup(tmp_path, [], [COMPLETED], claude_frontend=True, frontend_agent='claude')
+    db.update_task('TM-1', TaskState.INTERRUPTED, worktree=str(tmp_path), phase='frontend', role='backend',
+                   area='backend', session_id='thread-1')
+    await orchestrator.process(issue(), resume=db.get_task('TM-1'))
+    assert len(prompts) == 1 and not orchestrator.claude.run.await_args_list
+
 def test_coding_pass_gets_write_tools_but_not_git_history():
     args = ClaudeRunner('claude', max_turns=30).arguments({}, write=True, session_id='abc')
     assert 'Edit' in args and 'Write' in args and '--session-id' in args and '--max-turns' not in args

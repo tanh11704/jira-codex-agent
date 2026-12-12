@@ -389,7 +389,7 @@ class Orchestrator:
             if not finished:
                 return
 
-        if split and (task.get('phase') == 'frontend' if resume else area == 'frontend'):
+        if split and (self._frontend_role(task) if resume else area == 'frontend'):
             backend = json.loads(task['backend_report']) if resume and task.get('backend_report') else None
             finished, result = await self._guarded(issue.key, self._code_frontend(
                 issue, task, worktree, plan, backend, resume=bool(resume),
@@ -415,7 +415,7 @@ class Orchestrator:
         prompt = self._prompt(issue, task, plan, scope + ('' if coder.agent == 'codex' else IMPLEMENTER_SCOPE))
         if resume:
             prompt = self._resume_preamble(task, approvals=coder.agent == 'codex') + prompt
-        self.database.update_task(issue.key, TaskState.CODING, prompt=prompt, phase='coding')
+        self.database.update_task(issue.key, TaskState.CODING, prompt=prompt, phase='coding', role='backend')
         self.database.append_event(issue.key, 'lifecycle', f'Resuming {coder.name} session' if resume
                                    else f'Starting {coder.name} task')
 
@@ -767,6 +767,16 @@ class Orchestrator:
                                    f'{len(shot.screenshots)} screenshot(s))'
                                    + (f'\n{shot.blocked or shot.output}' if not shot.ok else ''))
         return shot
+
+    @staticmethod
+    def _frontend_role(task: dict) -> bool:
+        """Whether the frontend agent was coding the task when it stopped.
+
+        Rows from before the role column only have the phase, which verify steps and decision rounds overwrite; there a
+        full-stack task with a backend report was in its frontend half."""
+        if role := task.get('role'):
+            return role == 'frontend'
+        return task.get('phase') == 'frontend' or bool(task.get('backend_report') and task.get('area') == 'fullstack')
 
     @staticmethod
     def _verifiable(report: dict) -> bool:
@@ -1230,7 +1240,8 @@ class Orchestrator:
             if not answers:
                 break
             self._record_decisions(issue.key, answers, summary, 'report')
-            self.database.update_task(issue.key, TaskState.CODING, phase='coding')
+            self.database.update_task(issue.key, TaskState.CODING,
+                                      phase='frontend' if self._frontend_role(task) else 'coding')
             self.database.append_event(issue.key, 'lifecycle',
                                        f'{agent} continuing with the decisions (round {attempt + 1}/{rounds})')
             result = await fix(decisions_prompt(answers, self._contract()),
@@ -1446,7 +1457,7 @@ class Orchestrator:
                                   roles=('frontend',))
         if coder is None:
             return None
-        self.database.update_task(key, TaskState.CODING, phase='frontend')
+        self.database.update_task(key, TaskState.CODING, phase='frontend', role='frontend')
         self.database.append_event(key, 'lifecycle', f'{coder.name} resuming the frontend work' if resume
                                    else f'{coder.name} implementing the frontend')
         prompt = self._prompt(issue, task, plan, frontend_scope(backend, CODER_NAMES[backend_agent]))
@@ -1472,7 +1483,7 @@ class Orchestrator:
                                              codex_session=result.session_id, backend_agent=coder.agent)
         if frontend is not None:
             return frontend
-        self.database.update_task(issue.key, TaskState.CODING, phase='coding')
+        self.database.update_task(issue.key, TaskState.CODING, phase='coding', role='backend')
         self.database.append_event(issue.key, 'lifecycle', f'{coder.name} implementing the frontend instead')
         coder.roles = ('frontend',)
         frontend = await coder.fix(
@@ -1718,7 +1729,7 @@ class Orchestrator:
             raise ValueError('Task has no worktree to take over')
         agents = json.loads(task.get('agents') or '{}')
         sessions = json.loads(task.get('agent_sessions') or '{}')
-        role = 'frontend' if task.get('phase') == 'frontend' or ('frontend' in sessions and task.get('area') == 'frontend') \
+        role = 'frontend' if self._frontend_role(task) or ('frontend' in sessions and task.get('area') == 'frontend') \
             else 'backend'
         agent = (agents.get(role) or {}).get('agent') or self._role(role)['agent']
         session = task.get('session_id') if agent == 'codex' else sessions.get(role)
