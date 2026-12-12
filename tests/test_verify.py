@@ -284,6 +284,10 @@ def test_scoped_placeholders_fill_changed_files_and_skip_when_none_match(tmp_pat
     assert expand('mvn -Dtest={tests_names}', files) == "mvn -Dtest='test_app,a b'"
     assert expand('mvn -Dtest={tests_names:api/*}', files) is None
     assert expand('pytest {tests}', {'tests': [], 'sources': ['a.py'], 'files': ['a.py']}) is None
+    assert files['changed'] == ['src/app.py', 'tests/test_app.py', 'tests/conftest.py', 'web/a b.spec.ts', 'README.md']
+    assert expand('prettier --check {changed:*.md}', files) == 'prettier --check README.md'
+    assert expand(': {changed:web/*} && npm run build', files) == ": 'web/a b.spec.ts' && npm run build"
+    assert expand(': {changed:api/*} && npm run build', files) is None
 
 
 @pytest.mark.asyncio

@@ -145,10 +145,11 @@ async def run_checks(commands: list[str], cwd: Path, timeout: int, on_result=Non
 
 # Placeholders that scope a check to what the task touched, so a dev machine runs only the affected tests and the full
 # suite is left to CI: {files} every changed code file, {sources} changed code that is not a test, {tests} changed
-# test files. A _comma variant gives one comma-separated shell word, a _names variant the file names without folder or
+# test files, {changed} every changed file of any type (styles, JSON, Markdown: e.g. for a formatter). A bare
+# `: {changed:apps/web/*} && …` runs the rest of a command only when the task touched that folder. A _comma variant gives one comma-separated shell word, a _names variant the file names without folder or
 # extension, comma separated (JVM class names: -Dtest=, --tests). ":glob" keeps only matching paths, for monorepos:
 # {tests_names:apps/api/*}.
-PLACEHOLDER = re.compile(r'\{(files|sources|tests)(_comma|_names)?(?::([^{}\s]+))?\}')
+PLACEHOLDER = re.compile(r'\{(files|sources|tests|changed)(_comma|_names)?(?::([^{}\s]+))?\}')
 CODE_FILE = re.compile(r'\.(py|ts|tsx|js|jsx|mjs|cjs|mts|cts|vue|svelte|java|kt|kts|go|rb|cs|php|swift|rs|scala|dart)$')
 # A file that holds tests by its own name (test_x.py, x_test.go, x.spec.ts, XTest.java): helpers and fixtures under
 # tests/ are left out, because handing them to a runner alone finds no tests and fails.
@@ -161,9 +162,10 @@ def scoped(command: str) -> bool:
 
 def scope_files(files: list[str], worktree: Path) -> dict[str, list[str]]:
     """The changed files each placeholder stands for; deleted files are left out (a runner cannot load them)."""
-    code = [name for name in files if CODE_FILE.search(name) and (worktree / name).is_file()]
+    changed = [name for name in files if (worktree / name).is_file()]
+    code = [name for name in changed if CODE_FILE.search(name)]
     tests = [name for name in code if TEST_FILE.search(name.rsplit('/', 1)[-1])]
-    return {'files': code, 'tests': tests, 'sources': [name for name in code if name not in tests]}
+    return {'files': code, 'tests': tests, 'sources': [name for name in code if name not in tests], 'changed': changed}
 
 
 def _matching(match: re.Match, files: dict[str, list[str]]) -> list[str]:
@@ -201,8 +203,8 @@ Relevant output (trimmed):
 
 def checks_section(commands: list[str]) -> str:
     listed = '\n'.join(f'- {command}' for command in commands)
-    scope = ("\nPlaceholders like {tests}, {sources} and {files} are filled with the files you change (tests: test files "
-             "only); a command whose placeholder matches none of your files is skipped. The full suite runs in CI, so "
+    scope = ("\nPlaceholders like {tests}, {sources}, {files} and {changed} are filled with the files you change (tests: "
+             "test files only; changed: any file type); a command whose placeholder matches none of your files is skipped. The full suite runs in CI, so "
              "add or update tests next to the code you change: they are what runs here.\n"
              if any(scoped(command) for command in commands) else '')
     return f"""
