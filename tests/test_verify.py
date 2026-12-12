@@ -266,3 +266,46 @@ async def test_failures_already_on_base_are_not_blamed(tmp_path, blamed):
         assert state['state'] == 'review' and report['tests'][0]['result'] == 'PRE-EXISTING'
         assert 'Check lỗi sẵn có trên base' in report['report']
         assert json.loads((tmp_path / 'data' / 'baseline-checks.json').read_text())
+
+
+def test_scoped_placeholders_fill_changed_files_and_skip_when_none_match(tmp_path):
+    from jira_codex_agent.verify.checks import expand, scope_files
+    for name in ('src/app.py', 'tests/test_app.py', 'tests/conftest.py', 'web/a b.spec.ts', 'README.md'):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text('x')
+    files = scope_files(['src/app.py', 'tests/test_app.py', 'tests/conftest.py', 'web/a b.spec.ts', 'README.md',
+                         'src/deleted.py'], tmp_path)
+    assert files['tests'] == ['tests/test_app.py', 'web/a b.spec.ts']
+    assert files['sources'] == ['src/app.py', 'tests/conftest.py']
+    assert expand('pytest {tests}', files) == "pytest tests/test_app.py 'web/a b.spec.ts'"
+    assert expand('run --only {sources_comma}', files) == 'run --only src/app.py,tests/conftest.py'
+    assert expand('npm run build', files) == 'npm run build'
+    assert expand('vitest related {files:web/*}', files) == "vitest related 'web/a b.spec.ts'"
+    assert expand('mvn -Dtest={tests_names}', files) == "mvn -Dtest='test_app,a b'"
+    assert expand('mvn -Dtest={tests_names:api/*}', files) is None
+    assert expand('pytest {tests}', {'tests': [], 'sources': ['a.py'], 'files': ['a.py']}) is None
+
+
+@pytest.mark.asyncio
+async def test_scoped_check_runs_only_changed_tests_and_is_skipped_without_them(tmp_path, monkeypatch):
+    db, orchestrator, prompts = setup(tmp_path, [], [COMPLETED], verify_commands=['make lint', 'pytest {tests}'])
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests' / 'test_new.py').write_text('x')
+    monkeypatch.setattr('jira_codex_agent.verify.risk.changed_files', lambda worktree: ['tests/test_new.py'])
+    calls, fake = checks(orchestrator, True, True)
+    monkeypatch.setattr('jira_codex_agent.scheduler.orchestrator.run_check', fake)
+    await orchestrator.process(issue())
+    assert calls == ['make lint', 'pytest tests/test_new.py']
+    assert '{tests}' in prompts[0] and 'full suite runs in CI' in prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_scoped_check_without_matching_files_is_reported_skipped(tmp_path, monkeypatch):
+    db, orchestrator, _ = setup(tmp_path, [], [COMPLETED], verify_commands=['pytest {tests}'])
+    monkeypatch.setattr('jira_codex_agent.verify.risk.changed_files', lambda worktree: [])
+    calls, fake = checks(orchestrator)
+    monkeypatch.setattr('jira_codex_agent.scheduler.orchestrator.run_check', fake)
+    await orchestrator.process(issue())
+    task = db.get_task('TM-1')
+    assert calls == [] and task['state'] == 'review'
+    assert json.loads(task['report'])['tests'] == [{'command': 'pytest {tests}', 'result': 'SKIPPED'}]

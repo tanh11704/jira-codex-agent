@@ -38,8 +38,9 @@ from jira_codex_agent.jira.models import JiraIssue, JiraIssueFields, adf_to_text
 from jira_codex_agent.macos import SleepGuard
 from jira_codex_agent.projects import Project, ProjectStore, project_settings
 from jira_codex_agent.storage.database import Database, TaskState
-from jira_codex_agent.verify.checks import (CheckResult, check_fix_prompt, checks_section, failure_feedback,
-                                            failure_signature, killed_by_timeout, run_check, timed_out)
+from jira_codex_agent.verify.checks import (CheckResult, check_fix_prompt, checks_section, expand as expand_check,
+                                            failure_feedback, failure_signature, killed_by_timeout, run_check,
+                                            scope_files, scoped, timed_out)
 from jira_codex_agent import epics
 from jira_codex_agent.verify import acceptance as acceptance_check
 from jira_codex_agent.verify import mutation as mutation_check
@@ -661,12 +662,14 @@ class Orchestrator:
             promoted = report['status'] != 'COMPLETED'
             self.database.update_task(key, TaskState.CODING, phase='verifying')
             results, preexisting, flaky = [], [], []
-            if commands:
-                self.database.append_event(key, 'lifecycle', f'Running {len(commands)} local check(s)'
+            planned, unscoped = self._scoped_checks(key, worktree, commands)
+            if planned:
+                self.database.append_event(key, 'lifecycle', f'Running {len(planned)} local check(s)'
                                            + (' that the sandbox blocked' if promoted else ''))
-                results, preexisting, flaky = await self._run_checks(key, worktree, commands, timeout)
-            checked = {item.command: 'PASS' if item.ok else ('PRE-EXISTING' if item in preexisting else 'FAIL')
-                       for item in results}
+                results, preexisting, flaky = await self._run_checks(key, worktree, planned, timeout)
+            checked = {command: 'SKIPPED' for command in unscoped}
+            checked.update({item.command: 'PASS' if item.ok else ('PRE-EXISTING' if item in preexisting else 'FAIL')
+                            for item in results})
             failures = [item for item in results if not item.ok and item not in preexisting]
             if not failures and captures:
                 shot = await self._capture_ui(key, worktree, captures, timeout)
@@ -731,10 +734,27 @@ class Orchestrator:
                 return result.model_copy(update={'final_message': json.dumps(report, ensure_ascii=False)})
             self.database.update_task(key, TaskState.CODING, phase='fixing')
             self.database.append_event(key, 'lifecycle', f'{agent} fixing failed check {failed} (round {attempt + 1}/{rounds})')
-            skipped = commands[len(results):] if failed != CAPTURE_COMMAND else []
+            skipped = planned[len(results):] if failed != CAPTURE_COMMAND else []
             feedback = failure_feedback(failures, skipped)
             result = await fix(check_fix_prompt(feedback, self._contract()), result)
         return result
+
+    def _scoped_checks(self, key: str, worktree: Path, commands: list[str]) -> tuple[list[str], list[str]]:
+        """The commands to run now, with {tests}/{sources}/{files} filled from the task's changed files, and those
+        skipped because the change has no file for their placeholder. Recomputed every round: fixes add files."""
+        if not any(scoped(command) for command in commands):
+            return commands, []
+        files = scope_files(risk_check.changed_files(worktree), worktree)
+        planned, unscoped = [], []
+        for command in commands:
+            if (filled := expand_check(command, files)) is None:
+                unscoped.append(command)
+            else:
+                planned.append(filled)
+        if unscoped:
+            self.database.append_event(key, 'lifecycle', 'Skipping check(s) with no changed file to run on: '
+                                       + ', '.join(unscoped))
+        return planned, unscoped
 
     async def _capture_ui(self, key: str, worktree: Path, captures: list[dict], timeout: int) -> CaptureResult:
         self.database.append_event(key, 'lifecycle', f'Capturing {len(captures)} UI screen(s) outside the sandbox')

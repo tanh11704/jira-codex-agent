@@ -270,6 +270,18 @@ Claude reports COMPLETED:
 - Passing commands are added to the report's tests. Checks run before Claude's review, so the review never reads a broken
   build, and again after every fix.
 - Include setup in the list when a fresh worktree needs it, e.g. `pnpm install --frozen-lockfile`.
+- **Run only what the task touched** and leave the full suite to CI: in a command, `{tests}` stands for the test files
+  the task changed or added, `{sources}` for its changed non-test code and `{files}` for both (space separated and
+  shell-quoted; `{tests_comma}`, `{sources_comma}`, `{files_comma}` join them with commas; `{tests_names}` gives file
+  names without folder or extension, comma separated, i.e. JVM test class names). Add `:glob` to keep only matching
+  paths in a monorepo, e.g. `{tests_names:apps/core-service/*}`. Deleted files are left out.
+  A command whose placeholder matches no changed file is skipped and listed as `SKIPPED` in the report. They are
+  refilled after every fix round. Examples:
+  - `uv run pytest {tests}`: only the test files the task wrote or edited.
+  - `npx vitest related --run --passWithNoTests {files}`: tests that import the changed files.
+  - `npx jest --findRelatedTests --passWithNoTests {files}`.
+  - `cd apps/api && ./mvnw -B test -Dtest={tests_names:apps/api/*} -Dsurefire.failIfNoSpecifiedTests=false`.
+  Keep unscoped commands such as a type-check or build in the list if you want them on every task.
 - A failure whose log reports per-test timeouts (e.g. Vitest's `Test timed out in 5000ms`) is rerun
   `JCA_VERIFY_FLAKY_RETRIES` times (default 1) before it is blamed, without spending a fix round; a rerun that
   passes is listed in the report as an unstable check instead of ending the task PARTIAL.

@@ -124,7 +124,7 @@ private struct ProjectEditor: View {
             } header: {
                 Text("Local checks")
             } footer: {
-                Text("One shell command per line (e.g. npm ci, npm run build, npm test, ./gradlew check), run in order in the task worktree after the agent reports COMPLETED, outside its sandbox. On failure only the trimmed error output goes back to the agent. Lines starting with # are ignored. Leave empty to let agents run checks themselves.")
+                Text("One shell command per line (e.g. npm ci, npm run build, npm test, ./gradlew check), run in order in the task worktree after the agent reports COMPLETED, outside its sandbox. On failure only the trimmed error output goes back to the agent. {tests}, {sources} or {files} run a command only on what the task changed (e.g. uv run pytest {tests}, npx vitest related --run {files}) and skip it when nothing matches; leave the full suite to CI. Lines starting with # are ignored. Leave empty to let agents run checks themselves.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {

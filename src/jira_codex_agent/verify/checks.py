@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import os
 import re
+import shlex
 import signal
 import time
 from pathlib import Path
@@ -141,6 +143,49 @@ async def run_checks(commands: list[str], cwd: Path, timeout: int, on_result=Non
     return results
 
 
+# Placeholders that scope a check to what the task touched, so a dev machine runs only the affected tests and the full
+# suite is left to CI: {files} every changed code file, {sources} changed code that is not a test, {tests} changed
+# test files. A _comma variant gives one comma-separated shell word, a _names variant the file names without folder or
+# extension, comma separated (JVM class names: -Dtest=, --tests). ":glob" keeps only matching paths, for monorepos:
+# {tests_names:apps/api/*}.
+PLACEHOLDER = re.compile(r'\{(files|sources|tests)(_comma|_names)?(?::([^{}\s]+))?\}')
+CODE_FILE = re.compile(r'\.(py|ts|tsx|js|jsx|mjs|cjs|mts|cts|vue|svelte|java|kt|kts|go|rb|cs|php|swift|rs|scala|dart)$')
+# A file that holds tests by its own name (test_x.py, x_test.go, x.spec.ts, XTest.java): helpers and fixtures under
+# tests/ are left out, because handing them to a runner alone finds no tests and fails.
+TEST_FILE = re.compile(r'(^test_[^/]*|_test\.\w+|_spec\.\w+|\.(test|spec)\.\w+|Tests?\.\w+)$')
+
+
+def scoped(command: str) -> bool:
+    return bool(PLACEHOLDER.search(command))
+
+
+def scope_files(files: list[str], worktree: Path) -> dict[str, list[str]]:
+    """The changed files each placeholder stands for; deleted files are left out (a runner cannot load them)."""
+    code = [name for name in files if CODE_FILE.search(name) and (worktree / name).is_file()]
+    tests = [name for name in code if TEST_FILE.search(name.rsplit('/', 1)[-1])]
+    return {'files': code, 'tests': tests, 'sources': [name for name in code if name not in tests]}
+
+
+def _matching(match: re.Match, files: dict[str, list[str]]) -> list[str]:
+    names = files.get(match.group(1)) or []
+    return [name for name in names if fnmatch.fnmatch(name, pattern)] if (pattern := match.group(3)) else names
+
+
+def expand(command: str, files: dict[str, list[str]]) -> str | None:
+    """The command with its placeholders filled in; None when one of them stands for no file (nothing to check)."""
+    if any(not _matching(match, files) for match in PLACEHOLDER.finditer(command)):
+        return None
+
+    def fill(match: re.Match) -> str:
+        names = _matching(match, files)
+        if match.group(2) == '_names':
+            return shlex.quote(','.join(dict.fromkeys(name.rsplit('/', 1)[-1].split('.', 1)[0] for name in names)))
+        if match.group(2) == '_comma':
+            return shlex.quote(','.join(names))
+        return ' '.join(shlex.quote(name) for name in names)
+    return PLACEHOLDER.sub(fill, command)
+
+
 def failure_feedback(results: list[CheckResult], skipped: list[str]) -> str:
     failed = results[-1]
     passed = ''.join(f'- {r.command} → PASS\n' for r in results[:-1])
@@ -156,11 +201,15 @@ Relevant output (trimmed):
 
 def checks_section(commands: list[str]) -> str:
     listed = '\n'.join(f'- {command}' for command in commands)
+    scope = ("\nPlaceholders like {tests}, {sources} and {files} are filled with the files you change (tests: test files "
+             "only); a command whose placeholder matches none of your files is skipped. The full suite runs in CI, so "
+             "add or update tests next to the code you change: they are what runs here.\n"
+             if any(scoped(command) for command in commands) else '')
     return f"""
 LOCAL CHECKS (run by the automation, not by you)
 After you report COMPLETED, the automation runs these commands in this worktree on the developer's machine, in order:
 {listed}
-Do not run them, or any other full build or full test suite, yourself: their logs fill your context and waste tokens. While coding, run only narrow and fast checks when you need them (one test file, one type-check, one lint target). If a command fails you get its trimmed output in this session to fix; when all pass they are added to your report. In "tests", list only the checks you ran yourself.
+{scope}Do not run them, or any other full build or full test suite, yourself: their logs fill your context and waste tokens. While coding, run only narrow and fast checks when you need them (one test file, one type-check, one lint target). If a command fails you get its trimmed output in this session to fix; when all pass they are added to your report. In "tests", list only the checks you ran yourself.
 These commands run outside your sandbox, with Docker, Testcontainers and the network available. When a check needs those and your sandbox blocks it, do not request escalation or retry it: mark it BLOCKED in "tests" and, if the implementation is otherwise complete, report COMPLETED (or set "sandbox_blocked_only" to true) so the automation verifies it here. A failure that already exists on the base commit is detected automatically and not blamed on you.
 """
 
